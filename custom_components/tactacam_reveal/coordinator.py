@@ -13,7 +13,8 @@ from urllib.parse import urlparse
 
 from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.const import EVENT_HOMEASSISTANT_FINAL_WRITE
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.event import async_track_time_change
 from homeassistant.helpers.start import async_at_started
@@ -207,6 +208,10 @@ class RevealCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self.entry.async_on_unload(
             async_track_time_change(self.hass, self.stats.async_notify, hour=0, minute=0, second=1)
         )
+        # Home Assistant stops without unloading its integrations.
+        self.entry.async_on_unload(
+            self.hass.bus.async_listen(EVENT_HOMEASSISTANT_FINAL_WRITE, self._async_save_all)
+        )
         # Not earlier: automations and AI Task entities must be there to
         # deal with the photos that arrived during a restart.
         self.entry.async_on_unload(async_at_started(self.hass, self._async_started))
@@ -233,6 +238,10 @@ class RevealCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         await asyncio.gather(*tasks, return_exceptions=True)
         if self.model:
             await self.model.async_release(self.entry.entry_id)
+        await self._async_save_all()
+
+    async def _async_save_all(self, _event: Event | None = None) -> None:
+        """Write down where everything stands."""
         await self._async_save()
         await self.stats.async_save()
         await self.review.async_save()

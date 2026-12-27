@@ -7,6 +7,7 @@ import {
   BASE_STYLE,
   PLATFORM,
   THEME,
+  amount,
   canShareFiles,
   dayText,
   download,
@@ -373,8 +374,9 @@ class TrailwatchGallery extends HTMLElement {
       [act, label] = ["stop", "Stop"];
     } else if (typeof found === "number") {
       text = `Fetching older photos from Reveal: ${found.toLocaleString()} so far`;
-    } else if (this._sortable) {
-      text = `${plural(this._sortable, "photo")} ${this._sortable === 1 ? "is" : "are"} not sorted yet.`;
+    } else if (this._sortable && amount(this._sortable)) {
+      const one = this._sortable.photos + this._sortable.videos === 1;
+      text = `${amount(this._sortable)} ${one ? "is" : "are"} not sorted yet.`;
       [act, label] = ["sort", "Sort now"];
     }
     this._part("status").hidden = !text;
@@ -392,7 +394,7 @@ class TrailwatchGallery extends HTMLElement {
   async _press(name) {
     try {
       await this._hass.callService("button", "press", { entity_id: this._ids[name] });
-      if (name === "sort") this._sortable = 0;
+      if (name === "sort") this._sortable = null;
       if (name === "older") this._older = false;
       this._showStatus();
     } catch (err) {
@@ -416,7 +418,7 @@ class TrailwatchGallery extends HTMLElement {
       }
       this._counts = result.counts;
       this._titles = result.titles;
-      this._sortable = result.sortable || 0;
+      this._sortable = result.sortable;
       this._older = result.older || false;
       this._items = [];
       this._builtOn = dayAgo(0);
@@ -787,7 +789,7 @@ class TrailwatchGallery extends HTMLElement {
     if (photos) choices.push(["photos", plural(photos, "photo"), true, false]);
     if (videos) choices.push(["videos", plural(videos, "video"), false, true]);
     const ask = this._dialog(`<h2>Download</h2>
-      <p class="soft">${esc([photos && plural(photos, "photo"), videos && plural(videos, "video")].filter(Boolean).join(" and "))},
+      <p class="soft">${esc(amount({ photos, videos }))},
         about ${megabytes(count.bytes)}.${several ? " Several files arrive as one zip file." : ""}</p>
       <div class="choices">${choices
         .map(([key, text], i) => `<button class="${i ? "" : "main"}" data-key="${key}">${esc(text)}</button>`)

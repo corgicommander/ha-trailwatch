@@ -192,7 +192,7 @@ you ask for yourself goes first. Of the automatic requests the newest 20 wait, f
 | Action | Purpose |
 |---|---|
 | `tactacam_reveal.classify_media` | Classify one archived photo, and sort it if you like. |
-| `tactacam_reveal.classify_archive` | Classify photos that are not sorted yet, optionally by camera and date. With `include_sorted`, also those sorted before, except by hand; with `include_by_hand`, all of them. |
+| `tactacam_reveal.classify_archive` | Classify what is not sorted yet, photos and videos, optionally by camera and date. With `include_sorted`, also those sorted before, except by hand; with `include_by_hand`, all of them. |
 | `tactacam_reveal.sort_media`, `relabel` | Move a photo and its video to another label. |
 | `tactacam_reveal.set_reference` | Use a photo as the camera's empty scene. |
 

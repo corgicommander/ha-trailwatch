@@ -110,20 +110,21 @@ def _counts(items: list[Item], wanted: dict[str, Any]) -> dict[str, Any]:
 
 
 def _to_do(hass: HomeAssistant, items: list[Item]) -> dict[str, Any]:
-    """What could be done to see more: sort photos, and fetch older ones."""
-    sortable = 0
+    """What could be done to see more: sort what is not sorted, and fetch older photos."""
+    sortable = {"photos": 0, "videos": 0}
     for coordinator in coordinators(hass):
         if not coordinator.classifier.enabled or coordinator.sorter.batch_running:
             continue
         cameras = set(coordinator.own_folders(classified=True))
-        sortable += sum(
-            item.has_photo
-            and item.camera in cameras
-            and item.is_in(UNSORTED)
-            # These are sorted without being asked for.
-            and item.path not in coordinator.sorter.waiting
-            for item in items
-        )
+        for item in items:
+            if (
+                item.camera in cameras
+                and item.is_in(UNSORTED)
+                # These are sorted without being asked for.
+                and item.path not in coordinator.sorter.waiting
+                and item.path not in coordinator.videos.waiting
+            ):
+                sortable["photos" if item.has_photo else "videos"] += 1
     return {"sortable": sortable, "older": any(c.older_possible for c in coordinators(hass))}
 
 

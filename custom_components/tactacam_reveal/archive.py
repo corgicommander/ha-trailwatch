@@ -286,23 +286,27 @@ def find_photos(
     since: str | None,
     until: str | None,
 ) -> list[str]:
-    """List archive-relative photos by the time they were taken, without
-    reference photos."""
+    """List archive-relative photos, and clips without one, by the time they were
+    taken. Reference photos are left out."""
     base = root.resolve()
     wanted = None if cameras is None else set(cameras)
     found = []
     for camera_dir in camera_folders(root):
         if wanted is not None and camera_dir.name not in wanted:
             continue
-        for photo in camera_dir.rglob(f"*{PHOTO}"):
-            relative = photo.relative_to(base)
+        photos = set()
+        for path in (*camera_dir.rglob(f"*{PHOTO}"), *camera_dir.rglob(f"*{VIDEO}")):
+            if photo_of(path.name) in photos:
+                continue  # A clip; it is looked at with its photo.
+            photos.add(path.name)
+            relative = path.relative_to(base)
             folders = relative.parts[1:-1]
             if REFERENCE in folders or any(p.startswith((".", "@")) for p in folders):
                 continue
-            date = capture_date(photo.name)
+            date = capture_date(path.name)
             if (since and (not date or date < since)) or (until and (not date or date > until)):
                 continue
-            found.append((sort_key(photo.name), relative.as_posix()))
+            found.append((sort_key(path.name), relative.as_posix()))
     return [relative for _, relative in sorted(found)]
 
 

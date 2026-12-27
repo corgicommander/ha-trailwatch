@@ -127,9 +127,10 @@ async def test_counts_and_pages(hass, pictures, ws):
     assert seen == [pictures[n] for n in ("deer", "both", "turkey", "doubtful", "empty", "new")]
 
 
-async def test_what_is_left_to_do(hass, setup, pictures, ai, hass_ws_client, reveal):
-    """The page offers to sort loose photos and to fetch older ones."""
+async def test_what_is_left_to_do(hass, setup, archive, pictures, ai, hass_ws_client, reveal):
+    """The page offers to sort loose photos and videos, and to fetch older photos."""
     reveal.pages = False  # So that the first sync cannot be complete.
+    (archive / "Creek/2026-11-01_10-00-00_CAM2-7_video.mp4").write_bytes(b"clip")
     for number in range(100):
         reveal.add("CAM1", ago(hours=300 - number), number)
     assert await async_setup_component(hass, "http", {})
@@ -141,14 +142,14 @@ async def test_what_is_left_to_do(hass, setup, pictures, ai, hass_ws_client, rev
     async def look():
         await client.send_json_auto_id({"type": "tactacam_reveal/gallery"})
         result = (await client.receive_json())["result"]
-        return result["sortable"], result["older"]
+        return result["sortable"]["photos"], result["sortable"]["videos"], result["older"]
 
-    assert await look() == (101, False)  # With the unsorted photo of the other camera.
+    assert await look() == (101, 1, False)  # With what is unsorted of the other camera.
     coordinator._complete.clear()
     coordinator.options["cameras"] = {"Creek": {"classify": False}}
-    assert await look() == (100, True)
+    assert await look() == (100, 0, True)
     coordinator.classifier.ai_entity = ""
-    assert await look() == (0, True)
+    assert await look() == (0, 0, True)
 
 
 async def test_thumbnail(hass, pictures, ws, hass_client_no_auth, freezer):

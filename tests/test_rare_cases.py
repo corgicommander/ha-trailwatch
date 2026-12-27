@@ -7,13 +7,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from copy import deepcopy
 from datetime import timedelta
+from threading import Event
 from unittest.mock import patch
 
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
 from homeassistant.components import persistent_notification
+from homeassistant.const import EVENT_HOMEASSISTANT_FINAL_WRITE
 from homeassistant.util import dt as dt_util
 
 from custom_components.tactacam_reveal import videos
@@ -74,6 +77,18 @@ async def classify_archive(hass, **data):
     )
     await hass.async_block_till_done(wait_background_tasks=True)
     return result
+
+
+async def stop_and_start(hass, entry, storage):
+    """Home Assistant ends and starts again. Unlike with a reload, the integration is
+    not told, and only what is written by then is there afterwards."""
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_FINAL_WRITE)
+    await hass.async_block_till_done()
+    written = deepcopy(storage)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    storage.update(written)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
 
 
 def slowly(units):
@@ -505,6 +520,55 @@ async def test_clip_that_nobody_could_look_at(
     assert place(archive, 7) == ["coyote"]
 
 
+async def test_clip_without_a_photo_in_a_run(
+    hass, setup, reveal, archive, freezer, server, classified, aioclient_mock  # noqa: F811
+):  # fmt: skip
+    """Stored without a classifier, which is chosen later. There is no photo to find it
+    by. The first run fails, and the next one does not."""
+    reveal.videos = [video("CAM1", ago(days=1), 7)]
+    # The photo of this one is sorted, and the clip belongs to it.
+    pair = archived(photo("CAM1", ago(days=2), 8))
+    put(archive, f"Back_Field/deer/{pair}")
+    put(archive, f"Back_Field/{pair.replace('_photo.jpg', '_video.mp4')}", CLIP)
+    entry = await setup({"classifier": "none"}, entry_id="entry")
+    await pass_time(hass, freezer, 5)
+    hass.config_entries.async_update_entry(entry, options=SERVER)
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    aioclient_mock.post("http://server:8765/v1/classify_video", exc=TimeoutError())
+    assert await classify_archive(hass) == {"queued": 1}
+    assert place(archive, 7, ".mp4") == ["unsorted"]
+    aioclient_mock.clear_requests()
+    server.health(json={"status": "ok", "version": "0.2.1"})
+    server.clip(COYOTE)
+    assert await classify_archive(hass) == {"queued": 1}
+    assert place(archive, 7) + place(archive, 7, ".mp4") == ["coyote"] * 2
+    assert place(archive, 8) == ["deer"]
+    assert classified == []  # Old, so no news.
+    notes = persistent_notification._async_get_or_create_notifications(hass)
+    assert "Classified 1 of 1 photos and videos" in str(notes)
+
+
+async def test_waiting_clip_in_a_run(
+    hass, setup, reveal, archive, known, freezer, server, classified, aioclient_mock  # noqa: F811
+):  # fmt: skip
+    """It is tried at once, but as news: it can still cause an alert."""
+    known()
+    url = "http://server:8765/v1/classify_video"
+    aioclient_mock.post(url, status=500, json={"detail": "ffmpeg failed"})
+    await setup({**SERVER, "quiet_labels": ""}, entry_id="entry")
+    reveal.videos = [video("CAM1", ago(minutes=0), 7)]
+    for _ in range(3):
+        await pass_time(hass, freezer, 5)
+    assert place(archive, 7, ".mp4") == ["unsorted"]
+    aioclient_mock.clear_requests()
+    server.health(json={"status": "ok", "version": "0.2.1"})
+    server.clip(COYOTE)
+    assert await classify_archive(hass) == {"queued": 0}
+    assert place(archive, 7) + place(archive, 7, ".mp4") == ["coyote"] * 2
+    assert [(event["labels"], event["notify"]) for event in classified] == [(["coyote"], True)]
+
+
 async def test_unsure_clip_of_an_empty_photo(
     hass, setup, reveal, archive, known, freezer, server  # noqa: F811
 ):  # fmt: skip
@@ -655,6 +719,92 @@ async def test_restart_between_sorting_and_telling(
     assert [(e["media_type"], e["labels"], e["notify"]) for e in classified[1:]] == [
         ("video", ["coyote", "deer"], True)
     ]
+
+
+async def test_stop_right_after_a_clip_was_stored(
+    hass, setup, reveal, archive, known, freezer, server, classified, hass_storage  # noqa: F811
+):  # fmt: skip
+    """The next start finds the file, and must not take it for one that was dealt with."""
+    known()
+    server.photo(subject())
+    server.clip(COYOTE)
+    options = {**SERVER, "quiet_labels": "", "notify_cooldown_minutes": 0}
+    entry = await setup(options, entry_id="entry")
+    reveal.add("CAM1", ago(minutes=1), 7)
+    for _ in range(2):
+        await pass_time(hass, freezer, 5)
+    store_clip = videos._store_clip
+
+    def store(*args):
+        store_clip(*args)
+        raise asyncio.CancelledError
+
+    reveal.videos = [video("CAM1", ago(minutes=0), 7)]
+    with patch.object(videos, "_store_clip", store):
+        entry.runtime_data.videos.async_sync()
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert place(archive, 7, ".mp4") == ["deer"]
+    await stop_and_start(hass, entry, hass_storage)
+    await pass_time(hass, freezer, 5)
+    assert place(archive, 7) + place(archive, 7, ".mp4") == ["coyote-deer"] * 2
+    assert [(event["media_type"], event["notify"]) for event in classified] == [
+        ("photo", True),
+        ("video", True),
+    ]
+
+
+async def test_stop_right_after_a_button(hass, setup, reveal, archive, known, hass_storage):
+    """The older photos that somebody asked for are fetched after the start."""
+    known()
+    for number in range(130):
+        reveal.add("CAM1", ago(hours=900 - number), number)
+    newest = [f"{item['photoId']}:photo" for item in reveal.photos["CAM1"][:100]]
+    hass_storage["tactacam_reveal.entry.archive_v3"]["data"]["seen"] = newest
+    entry = await setup(entry_id="entry")
+    with patch.object(entry.runtime_data, "_async_archive_soon"):
+        entry.runtime_data.async_fetch_older()
+    assert files(archive) == []
+    await stop_and_start(hass, entry, hass_storage)
+    assert len(files(archive)) == 30
+
+
+async def test_stop_while_the_next_photo_is_looked_at(
+    hass, setup, reveal, archive, known, freezer, server, classified, hass_storage  # noqa: F811
+):  # fmt: skip
+    """Others were announced already, and must not be announced again."""
+    known()
+    server.photo(subject())
+    options = {**SERVER, "quiet_labels": "", "notify_cooldown_minutes": 0}
+    entry = await setup(options, entry_id="entry")
+    coordinator = entry.runtime_data
+    classify, sent = coordinator.classifier.async_classify, []
+
+    async def one_takes_long(relative):
+        if "SYFW00007" in relative:
+            await asyncio.Event().wait()
+        return await classify(relative)
+
+    async def send(data, taken):
+        """It takes seconds, in which what is known by now is saved."""
+        freezer.tick(timedelta(seconds=3))
+        async_fire_time_changed(hass)
+        await slowly(1)
+        sent.append(data["relative"])
+
+    for number in (7, 8, 9):
+        reveal.add("CAM1", ago(minutes=10 - number), number)
+    with (
+        patch.object(coordinator.classifier, "async_classify", one_takes_long),
+        patch.object(coordinator.alerts, "async_send", send),
+    ):
+        freezer.tick(timedelta(minutes=5, seconds=1))
+        async_fire_time_changed(hass)
+        for _ in range(500):
+            await hass.async_add_executor_job(Event().wait, 0.01)
+            if len(sent) == 2:
+                break
+        await stop_and_start(hass, entry, hass_storage)
+    assert sorted(event["photo_id"][-6:] for event in classified) == ["07.jpg", "08.jpg", "09.jpg"]
 
 
 async def test_tried_for_most_of_a_day(hass, setup, reveal, archive, known, freezer):

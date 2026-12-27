@@ -17,6 +17,8 @@ from homeassistant.helpers.storage import Store
 
 from .alerts import is_fresh
 from .archive import (
+    PHOTO,
+    VIDEO,
     archive_location,
     camera_of,
     capture_time,
@@ -209,6 +211,7 @@ class PhotoSorter:
             )
             if live:  # Right now, so that a restart does not announce it again.
                 self.waiting.done(item)
+                self._store.async_delay_save(self._data, 1)
             if sort and not live:  # What only its clip shows would be lost otherwise.
                 data |= await coordinator.videos.async_look_again(relative, fire_event=fire_event)
         finally:
@@ -317,10 +320,12 @@ class PhotoSorter:
         include_sorted: bool = False,
         include_by_hand: bool = False,
     ) -> int:
-        """Classify and sort archived photos in the background; return how many.
+        """Classify and sort archived photos, and clips without one, in the background;
+        return how many.
 
         Without a camera, those with classification turned off are left out.
         """
+        clips = self.coordinator.videos.waiting
         if self.batch_running:
             raise RuntimeError("Photos are already being processed")
         self.batch_running = True  # Before the first await: a double tap comes fast.
@@ -338,10 +343,12 @@ class PhotoSorter:
             wanted = self._not_by_hand if include_sorted else self._not_looked_at
             photos = [relative for relative in photos if wanted(relative)]
         # New ones that wait for their next try are tried now, but still as news.
-        photos = [relative for relative in photos if relative not in self.waiting]
+        photos = [r for r in photos if r not in self.waiting and r not in clips]
         self.waiting.all_due()
+        clips.all_due()
         self.async_work()
-        if not photos and self.waiting:  # Nothing else to do, or to report.
+        self.coordinator.videos.async_work()
+        if not photos and (self.waiting or clips):  # Nothing else to do, or to report.
             self.batch_running = False
             return 0
         self.batch_total, self.batch_done = len(photos), 0
@@ -369,12 +376,17 @@ class PhotoSorter:
         photo that took it down must not end the whole run."""
         for _ in range(_WAITS):
             try:
-                return await self.async_classify(relative, fire_event=False)
+                return await self._async_again(relative)
             except (NotReadyError, RefusedError) as err:
                 # Down from the start: better to say so at once.
                 if self._batch_stop or (first and isinstance(err, RefusedError)):
                     raise
             await asyncio.sleep(_WAIT_SECONDS)
+        return await self._async_again(relative)
+
+    async def _async_again(self, relative: str) -> dict[str, Any]:
+        if relative.endswith(VIDEO):
+            return await self.coordinator.videos.async_classify_alone(relative)
         return await self.async_classify(relative, fire_event=False)
 
     async def _async_batch(self, photos: list[str]) -> None:
@@ -412,19 +424,25 @@ class PhotoSorter:
         finally:
             self.batch_running = False
             self.async_changed()
-            self._report_batch(categories, sources, failed, ending)
+            what = "photos" if all(r.endswith(PHOTO) for r in photos) else "photos and videos"
+            self._report_batch(what, categories, sources, failed, ending)
         await self.coordinator.review.async_refresh()
 
     @callback
     def _report_batch(
-        self, categories: dict[str, int], sources: dict[str, int], failed: int, ending: str
+        self,
+        what: str,
+        categories: dict[str, int],
+        sources: dict[str, int],
+        failed: int,
+        ending: str,
     ) -> None:
         names = {"local": "local model", "ai": "AI Task", "none": "nobody"}
         folders = ", ".join(f"{pretty_category(k)} ({v})" for k, v in sorted(categories.items()))
         decided = ", ".join(f"{names.get(k, k)} ({v})" for k, v in sorted(sources.items()))
         persistent_notification.async_create(
             self.hass,
-            f"Classified {sum(categories.values())} of {self.batch_total} photos"
+            f"Classified {sum(categories.values())} of {self.batch_total} {what}"
             f"{f', {failed} failed' if failed else ''}.\n\n"
             f"**Decided by:** {decided or 'nothing'}\n\n"
             f"**Sorted into:** {folders or 'nothing'}{ending}",

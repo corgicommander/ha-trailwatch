@@ -58,6 +58,12 @@ export function plural(count, word) {
   return `${count.toLocaleString()} ${word}${count === 1 ? "" : "s"}`;
 }
 
+/** "3 photos and 1 video", or "" for none of both. */
+export function amount({ photos, videos }) {
+  const parts = [photos && plural(photos, "photo"), videos && plural(videos, "video")];
+  return parts.filter(Boolean).join(" and ");
+}
+
 /** Entity IDs of the integration by translation key: {name: key} -> {name: id}. */
 export function findEntities(hass, keys) {
   const ids = {};

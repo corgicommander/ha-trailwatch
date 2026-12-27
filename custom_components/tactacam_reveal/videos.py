@@ -340,11 +340,12 @@ class VideoManager:
         if archived and not doubtful and video_id not in self._late:
             self._mark_seen(video_id, requested, still)
             return
-        # It stays on this list until it is dealt with, whatever comes in between.
+        # It stays on this list until it is dealt with, whatever comes in between: a
+        # stop that finds the file stored, for example. Hence written down now.
         self._late.add(video_id, quiet=quiet, since=first_seen)
+        self._changed()
         late = self._late.items[video_id]
         if not (still or requested or complete or self._late.is_old(late)):
-            self._changed()
             return  # Maybe its photo was not listed yet, or not downloaded.
         try:
             if archived and not doubtful:  # A restart came right after it was stored.
@@ -487,6 +488,13 @@ class VideoManager:
             finally:
                 self._changed()
 
+    async def async_classify_alone(self, relative: str) -> dict[str, Any]:
+        """Classify an archived clip that has no photo. It gets a frame as its photo."""
+        data = await self._async_classify({"relative": relative}, fire_event=False)
+        if data is None:
+            raise NotClassifiedError("there is no picture of the clip")
+        return data
+
     async def async_look_again(self, relative: str, *, fire_event: bool) -> dict[str, Any]:
         """An archived photo was classified on its own: its clip has a say, too.
 
@@ -610,6 +618,7 @@ class VideoManager:
             why_not="nothing new in the video",
         )
         self.waiting.done(item)  # Right now, so that a restart does not announce it again.
+        self._changed()
         await coordinator.review.async_refresh()
         return data
 
@@ -693,6 +702,7 @@ class VideoManager:
         photo_id = item["photo_id"]
         if self.pending and self.pending["photo_id"] == photo_id:
             self.pending["by_hand"] = by_hand or self.pending.get("by_hand", False)
+            self._changed()
             return
         known = next((q for q in self.queue if q["photo_id"] == photo_id), None)
         if known and not by_hand:

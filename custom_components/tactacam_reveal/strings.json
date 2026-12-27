@@ -265,7 +265,7 @@
     },
     "classify_archive": {
       "name": "Classify archive",
-      "description": "Classify and sort archived photos in the background. Progress appears on the Photo processing sensor and a notification summarizes the result. For administrators and automations.",
+      "description": "Classify and sort archived photos in the background, with their videos. Progress appears on the Photo processing sensor and a notification summarizes the result. For administrators and automations.",
       "fields": {
         "camera": {
           "name": "Camera",
