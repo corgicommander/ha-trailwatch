@@ -3,23 +3,67 @@
     "step": {
       "user": {
         "title": "Connect Tactacam Reveal",
-        "description": "Sign in with the account used by the Reveal web portal.",
+        "description": "Sign in with the account you use in the Reveal app.",
         "data": {
           "username": "Email",
-          "password": "Password",
-          "scan_interval": "Check interval (minutes)",
-          "download_photos": "Download photos",
-          "download_videos": "Download videos",
-          "persistent_notifications": "Create persistent notifications"
+          "password": "Password"
+        }
+      },
+      "classifier": {
+        "title": "Sort photos",
+        "description": "Trailwatch can sort every photo by what is in it, so that you only get alerts for real sightings.\n\nThe **built-in model** (Google SpeciesNet) runs on this Home Assistant. It is free, and photos stay at home. It downloads about 500 MB once. While it looks at photos it needs free memory: about 1 GB on ARM computers and 2 GB on Intel or AMD.",
+        "data": {
+          "classifier": "Who looks at the photos?",
+          "country": "Country",
+          "admin1_region": "State or region",
+          "ai_task_entity": "AI Task entity"
+        },
+        "data_description": {
+          "country": "Where the cameras are. The model then rules out animals that do not live there.",
+          "admin1_region": "In the United States the state, such as TX or Texas. Leave empty elsewhere.",
+          "ai_task_entity": "Optional. Gets the photos the local classifier is not sure about, or all photos without one. It must be able to look at images, and its provider charges for it."
+        }
+      },
+      "server": {
+        "title": "Classifier server",
+        "description": "The address of a computer that runs the camera-trap classifier server.",
+        "data": {
+          "classifier_url": "Server address",
+          "classifier_token": "Token"
+        },
+        "data_description": {
+          "classifier_url": "For example http://192.168.1.10:8765.",
+          "classifier_token": "Only if the server was started with one."
+        }
+      },
+      "reauth_confirm": {
+        "title": "Sign in to Reveal again",
+        "description": "Reveal no longer accepts the saved password of {username}. Enter the current one.",
+        "data": {
+          "password": "Password"
+        }
+      },
+      "reconfigure": {
+        "title": "Change the Reveal password",
+        "description": "Enter the current Reveal password of {username}. Photos and settings stay as they are.",
+        "data": {
+          "password": "Password"
         }
       }
     },
     "error": {
-      "cannot_connect": "Could not connect to Reveal",
-      "invalid_auth": "Reveal rejected the email or password"
+      "cannot_connect": "Could not connect to Reveal. Check the internet connection and try again.",
+      "invalid_auth": "Reveal rejected the email or password",
+      "ai_no_attachments": "This AI Task entity cannot look at images",
+      "cannot_reach_classifier": "No classifier server answered at this address",
+      "invalid_token": "The server does not accept this token",
+      "unknown_country": "This country is not known. Choose one from the list.",
+      "unknown_region": "Enter a state such as TX or Texas"
     },
     "abort": {
-      "already_configured": "This Reveal account is already configured"
+      "already_configured": "This Reveal account is already set up",
+      "reauth_successful": "Signed in again",
+      "reconfigure_successful": "The password was changed"
     }
   },
   "options": {
@@ -36,7 +80,7 @@
       "downloads": {
         "title": "Downloads & storage",
         "data": {
-          "scan_interval": "Check interval (minutes)",
+          "scan_interval": "Look for new photos every",
           "download_photos": "Download photos",
           "download_videos": "Download requested videos",
           "persistent_notifications": "Create a Home Assistant notification for every new photo",
@@ -44,38 +88,36 @@
           "auto_request_videos": "Automatically request videos"
         },
         "data_description": {
-          "false_positive_retention_days": "Photos classified as empty (false positives) older than this are deleted daily. 0 keeps them forever.",
-          "download_videos": "Reveal only uploads a video when it is requested (in the Reveal app or automatically below). Requested videos are archived next to their photo and classified.",
+          "download_photos": "Needed for everything else: only downloaded photos are sorted and can cause alerts.",
+          "false_positive_retention_days": "Photos sorted as empty (false positives) older than this are deleted daily. 0 keeps them forever.",
+          "download_videos": "Reveal only uploads a video when it is requested, in the Reveal app, on Trailwatch's photo page or automatically below. Requested videos are archived next to their photo and sorted.",
           "auto_request_videos": "Ask Reveal for the video behind new photos. Turning this on opens a page to choose which animals trigger a request. Each video upload costs camera battery."
         }
       },
       "classification": {
         "title": "Classification",
-        "description": "A local camera-trap classifier server (for example SpeciesNet) is tried first. The AI Task entity is used when the local result is missing or not confident, and the stronger AI Task entity when the first AI answer is unsure. Put an empty photo of each scene in the camera's \"Reference photos\" folder to help the AI ignore rocks and logs.",
+        "description": "The local classifier looks at every photo first. The AI Task entity gets the photos it is not sure about, and the stronger one those the first AI is not sure about either. Use an empty photo of each scene as a reference to help the AI ignore rocks and logs.",
         "data": {
-          "auto_classify": "Classify and sort new photos",
-          "classifier_url": "Local classifier server URL",
-          "classifier_token": "Local classifier token",
-          "country": "Country code",
-          "admin1_region": "Region / state code",
+          "classifier": "Local classifier",
+          "country": "Country",
+          "admin1_region": "State or region",
+          "ai_task_entity": "AI Task entity",
+          "auto_classify": "Sort new photos and videos",
           "min_score": "Minimum local confidence",
-          "ai_task_entity": "AI Task entity (fallback)",
           "ai_task_entity_strong": "Stronger AI Task entity (second opinion)",
           "ai_instructions": "Extra AI instructions",
           "label_aliases": "Label aliases",
           "ai_cost_per_call": "Cloud cost per AI call"
         },
         "data_description": {
-          "classifier_url": "Optional. A local camera-trap classifier (free, runs on your own computer) decides most photos; the AI Task only gets the unclear ones. Leave empty to use only the AI Task: simpler to set up, but every photo and video costs AI tokens. For example http://192.168.1.10:8765.",
-          "classifier_token": "Only if the server was started with a token.",
-          "country": "ISO code such as US. Improves species accuracy. Defaults to the Home Assistant country.",
-          "admin1_region": "Optional, such as CA for California.",
-          "min_score": "Local results below this go to the AI fallback, or to 'Needs review' without one.",
-          "ai_task_entity": "Must support image attachments. Usually a fast, inexpensive model.",
-          "ai_task_entity_strong": "Optional. Asked only when the first AI answer is unsure, so a more capable (and costlier) model is used sparingly.",
-          "ai_instructions": "Appended to the AI prompt, such as 'Ignore my brown dog'.",
-          "label_aliases": "Comma-separated name=folder pairs that rename species, such as eastern cottontail=rabbit.",
-          "ai_cost_per_call": "Used only to estimate cloud cost and the savings from local classification."
+          "country": "Where the cameras are. The model then rules out animals that do not live there.",
+          "admin1_region": "In the United States the state, such as TX or Texas. Leave empty elsewhere.",
+          "min_score": "Local results below this go to the AI, or to 'Needs review' without one.",
+          "ai_task_entity": "Optional. It must be able to look at images. Usually a fast, inexpensive model.",
+          "ai_task_entity_strong": "Optional. Asked only when the first AI is unsure or fails, so a more capable (and costlier) model is used sparingly.",
+          "ai_instructions": "Added to the AI prompt, such as 'Ignore my brown dog'.",
+          "label_aliases": "Comma-separated name=label pairs that rename animals, such as eastern cottontail=rabbit, woodchuck=groundhog.",
+          "ai_cost_per_call": "Used only to estimate the cloud cost and the savings from local classification."
         }
       },
       "notifications": {
@@ -89,13 +131,13 @@
         },
         "data_description": {
           "notify_cooldown_minutes": "After a notification, the same animal on the same camera stays quiet this long, so a burst of photos sends one alert. 0 turns it off.",
-          "quiet_labels": "Comma-separated labels, such as squirrel, vehicle.",
-          "only_notify_labels": "Optional comma-separated allow list, such as human, deer. Empty means everything not in the quiet list."
+          "quiet_labels": "Comma-separated animals, such as squirrel, vehicle, bird (all birds except turkeys). Empty means none.",
+          "only_notify_labels": "Optional. Comma-separated animals, such as human, deer. Empty means everything that is not in the list above."
         }
       },
       "cameras": {
         "title": "Per-camera settings",
-        "description": "Every camera uses the global settings unless you customize it here. Tick one or more cameras, then choose settings for them; the same settings are applied to each ticked camera.\\n\\nCurrently customized: {customized}",
+        "description": "Every camera uses the global settings unless you customize it here. Tick one or more cameras, then choose settings for them; the same settings are applied to each ticked camera.\n\nCurrently customized: {customized}",
         "data": {
           "cameras": "Cameras to customize"
         }
@@ -105,7 +147,7 @@
         "description": "Fields left empty use the global values. Saving replaces any earlier custom settings of these cameras.",
         "data": {
           "use_global": "Use the global settings (remove customization)",
-          "classify": "Classify and sort photos",
+          "classify": "Sort photos and videos",
           "notify": "Send notifications",
           "only_notify_labels": "Only notify for",
           "quiet_labels": "Never notify for",
@@ -114,7 +156,7 @@
         "data_description": {
           "use_global": "Removes all custom settings below from the ticked cameras.",
           "only_notify_labels": "Comma-separated allow list, such as turtle, human.",
-          "quiet_labels": "Comma-separated, replaces the global list for these cameras.",
+          "quiet_labels": "Comma-separated; replaces the global list for these cameras. Enter none to be notified about everything.",
           "scene_notes": "Describe fixed objects that are not animals, for example 'the grey oval rock in the centre is not a turtle'. Overrides a scene.txt file in the camera's reference folder."
         }
       },
@@ -125,14 +167,66 @@
           "video_request_labels": "Animals that trigger a video request"
         },
         "data_description": {
-          "video_request_labels": "Comma-separated labels as used for folders, for example: deer, turkey, coyote, turtle. **Leave blank to automatically request ALL videos**, including empty frames."
+          "video_request_labels": "Comma-separated animals, for example: deer, turkey, coyote, turtle. **Leave blank to request ALL videos**, including those of empty photos. A list needs a classifier or an AI Task, as photos have to be sorted first."
+        }
+      },
+      "server": {
+        "title": "Classifier server",
+        "description": "The address of a computer that runs the camera-trap classifier server.",
+        "data": {
+          "classifier_url": "Server address",
+          "classifier_token": "Token"
+        },
+        "data_description": {
+          "classifier_url": "For example http://192.168.1.10:8765.",
+          "classifier_token": "Only if the server was started with one."
+        }
+      },
+      "notifications_off": {
+        "title": "Phone notifications",
+        "description": "**No alerts can be sent yet**, because nothing is set up to sort the photos. Choose a local classifier or an AI Task entity on the Classification page.\n\nSightings are sent with their photo to the selected phones. Every classified photo also fires the tactacam_reveal_media_classified event for your own automations; its notify field follows these rules too.",
+        "data": {
+          "notify_devices": "Phones to notify",
+          "notify_cooldown_minutes": "Cooldown for repeat sightings",
+          "quiet_labels": "Never notify for",
+          "only_notify_labels": "Only notify for"
+        },
+        "data_description": {
+          "notify_cooldown_minutes": "After a notification, the same animal on the same camera stays quiet this long, so a burst of photos sends one alert. 0 turns it off.",
+          "quiet_labels": "Comma-separated animals, such as squirrel, vehicle, bird (all birds except turkeys). Empty means none.",
+          "only_notify_labels": "Optional. Comma-separated animals, such as human, deer. Empty means everything that is not in the list above."
         }
       }
     },
     "error": {
-      "cannot_reach_classifier": "The classifier server did not answer at /health",
-      "ai_no_attachments": "This AI Task entity cannot analyze images",
+      "ai_no_attachments": "This AI Task entity cannot look at images",
+      "cannot_reach_classifier": "No classifier server answered at this address",
+      "invalid_token": "The server does not accept this token",
+      "unknown_country": "This country is not known. Choose one from the list.",
+      "unknown_region": "Enter a state such as TX or Texas",
       "no_camera_selected": "Tick at least one camera"
+    }
+  },
+  "selector": {
+    "classifier": {
+      "options": {
+        "built_in": "Built-in wildlife model (free, runs on this Home Assistant)",
+        "server": "Classifier server on another computer",
+        "none": "No local classifier (AI Task only, or no sorting)"
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "built_in_model": {
+        "state": {
+          "starting": "Starting",
+          "downloading": "Downloading",
+          "preparing": "Preparing",
+          "ready": "Ready",
+          "failed": "Problem"
+        }
+      }
     }
   },
   "services": {
@@ -146,13 +240,13 @@
         },
         "category": {
           "name": "Category",
-          "description": "Subjects such as 'dog-human'. Labels are lowercased and sorted; empty means falsepositives."
+          "description": "Animals separated by commas, such as 'dog, human' or 'mountain lion'. Empty means that nothing is in it."
         }
       }
     },
     "classify_media": {
       "name": "Classify media",
-      "description": "Classify an archived Reveal photo with the configured local classifier and AI fallback, and optionally sort it.",
+      "description": "Classify an archived Reveal photo with the local classifier and the AI Task, and optionally sort it.",
       "fields": {
         "media_content_id": {
           "name": "Media content ID",
@@ -170,7 +264,7 @@
     },
     "classify_archive": {
       "name": "Classify archive",
-      "description": "Classify and sort archived photos in the background. Progress appears on the Photo processing sensor and a notification summarizes the result.",
+      "description": "Classify and sort archived photos in the background. Progress appears on the Photo processing sensor and a notification summarizes the result. For administrators and automations.",
       "fields": {
         "camera": {
           "name": "Camera",
@@ -186,7 +280,7 @@
         },
         "include_sorted": {
           "name": "Include sorted photos",
-          "description": "Also re-classify photos already in a category folder."
+          "description": "Also re-classify photos already in a category folder, except those sorted by hand."
         }
       }
     },
@@ -200,7 +294,7 @@
         },
         "category": {
           "name": "Category",
-          "description": "Such as deer or dog-human. Empty means false positives."
+          "description": "Animals separated by commas, such as 'dog, human' or 'mountain lion'. Empty means that nothing is in it."
         }
       }
     },
@@ -217,12 +311,35 @@
   },
   "issues": {
     "classifier_offline": {
-      "title": "Tactacam classifier server is offline",
-      "description": "The local classifier at {url} has not answered for over 10 minutes. New photos fall back to the AI Task entity, or wait in Needs review."
+      "title": "The trail camera classifier server is offline",
+      "description": "The classifier server at {url} has not answered for over 10 minutes. New photos go to the AI Task entity, or wait until it is back.\n\nTrailwatch can also classify photos itself, without a server: open the integration's options, page Classification."
+    },
+    "classifier_refuses": {
+      "title": "The trail camera classifier server refuses photos",
+      "description": "Its answer: {error}\n\nError 401 means that the token is wrong, and 400 usually that it does not know the country or region. With 422 the server's SpeciesNet does not work: it needs version 5.0.5. Photos go to the AI Task entity, or wait, until this is solved.\n\nTrailwatch can also classify photos itself, without a server: open the integration's options, page Classification."
     },
     "ai_fallback_failing": {
-      "title": "Tactacam AI fallback is failing",
-      "description": "The last AI classification failed: {error}. Check the AI provider's credit and the AI Task entity."
+      "title": "The trail camera AI Task is failing",
+      "description": "The last AI classifications failed: {error}\n\nCheck the AI provider's credit and the AI Task entity. The photos wait and are tried again."
+    },
+    "built_in_model_failed": {
+      "title": "The built-in wildlife model does not work",
+      "description": "{error}\n\nTrailwatch keeps trying. Until then photos go to the AI Task entity, or wait. If this computer is too small for the model, choose another classifier in the integration's options."
+    },
+    "videos_stored_twice": {
+      "title": "Trail camera videos are stored twice",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Remove the second copies?",
+            "description": "{count} videos are in the archive twice, which takes {size}. Trailwatch 1.0 could do that when the classifier server was slow to answer.\n\nSubmit deletes the second copies, and the pictures that were taken from them. Every video stays with its photo."
+          }
+        }
+      }
+    },
+    "phone_missing": {
+      "title": "A phone no longer gets trail camera alerts",
+      "description": "{count} of the phones chosen for alerts can no longer be reached. This happens when a phone is replaced or the Home Assistant app is set up again. Choose the phones again in the integration's options, page Phone notifications."
     }
   }
 }

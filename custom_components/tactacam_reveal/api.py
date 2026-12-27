@@ -1,30 +1,64 @@
+"""Client for the private web API behind the Reveal web portal."""
+
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from http import HTTPStatus
 import os
+from typing import Any
+
+from aiohttp import ClientError, ClientResponse, ClientTimeout
+from botocore import UNSIGNED
+from botocore.config import Config
+from botocore.exceptions import ClientError as CognitoError
+from pycognito import Cognito
+from pycognito.exceptions import ForceChangePasswordException, MFAChallengeException
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from pycognito import Cognito
-from botocore import UNSIGNED
-from botocore.config import Config
 
 from .const import API_BASE, AWS_REGION, CLIENT_ID, USER_AGENT, USER_POOL_ID
 
+# Answers of the sign-in service that a retry cannot fix. Everything else
+# (no internet, overload, maintenance) says nothing about the password.
+_REJECTED = {
+    "NotAuthorizedException",
+    "PasswordResetRequiredException",
+    "UserNotConfirmedException",
+    "UserNotFoundException",
+}
+_TIMEOUT = ClientTimeout(total=60, connect=15)
+# Clips are 10 to 20 MB and can arrive slowly.
+_DOWNLOAD_TIMEOUT = ClientTimeout(total=300, connect=15, sock_read=60)
 
-class RevealAuthenticationError(Exception):
-    """Reveal rejected the supplied account credentials."""
+
+class RevealError(Exception):
+    """Reveal could not be reached or gave an unusable answer."""
+
+
+class RevealAuthenticationError(RevealError):
+    """Reveal rejected the account's email or password."""
+
+
+class RevealRefusedError(RevealError):
+    """Reveal understood a request and will not carry it out."""
 
 
 class RevealApi:
+    """One Reveal account."""
+
     def __init__(self, hass: HomeAssistant, username: str, password: str) -> None:
         self._hass = hass
         self._username = username
         self._password = password
         self._cognito: Cognito | None = None
+        # Set when the password is wrong: trying it again and again would only
+        # lock the account. A new password comes with a new client.
+        self._rejected: RevealAuthenticationError | None = None
         # One login or token refresh at a time across concurrent requests.
         self._auth_lock = asyncio.Lock()
+
+    # --------------------------------------------------------------- sign-in
 
     def _authenticate_sync(self) -> None:
         # boto3 otherwise probes the EC2 metadata address while constructing
@@ -35,95 +69,147 @@ class RevealApi:
             CLIENT_ID,
             username=self._username,
             user_pool_region=AWS_REGION,
-            botocore_config=Config(signature_version=UNSIGNED),
+            botocore_config=Config(
+                signature_version=UNSIGNED,
+                connect_timeout=15,
+                read_timeout=30,
+                retries={"max_attempts": 1},
+            ),
         )
         cognito.authenticate(self._password)
         self._cognito = cognito
 
     async def async_authenticate(self) -> None:
+        """Sign in with the account's email and password."""
+        if self._rejected:
+            raise self._rejected
         try:
             await self._hass.async_add_executor_job(self._authenticate_sync)
-        except Exception as err:
-            raise RevealAuthenticationError(str(err)) from err
+        except (ForceChangePasswordException, MFAChallengeException) as err:
+            self._rejected = RevealAuthenticationError(
+                "Reveal asks for a new password or a second sign-in step"
+            )
+            raise self._rejected from err
+        except CognitoError as err:
+            code = err.response.get("Error", {}).get("Code")
+            # "Password attempts exceeded" has the same code, but passes.
+            if code in _REJECTED and "attempts exceeded" not in str(err).lower():
+                self._rejected = RevealAuthenticationError(str(err))
+                raise self._rejected from err
+            raise RevealError(f"Unable to sign in: {err}") from err
+        except Exception as err:  # pycognito passes on errors of several libraries.
+            raise RevealError(f"Unable to sign in: {type(err).__name__}: {err}") from err
 
-    async def _async_token(self) -> str:
+    async def _async_token(self, rejected: str | None = None) -> str:
+        """A valid access token; `rejected` is one Reveal no longer accepts."""
         async with self._auth_lock:
-            if self._cognito is None or not self._cognito.access_token:
+            cognito = self._cognito
+            if cognito is None or not cognito.access_token or cognito.access_token == rejected:
                 await self.async_authenticate()
             else:
                 try:
-                    await self._hass.async_add_executor_job(self._cognito.check_token)
-                except Exception:
+                    await self._hass.async_add_executor_job(cognito.check_token)
+                except Exception:  # The refresh token ran out: sign in again.
                     await self.async_authenticate()
             assert self._cognito is not None
             return self._cognito.access_token
 
-    async def async_get(self, path: str, params: dict[str, Any] | None = None) -> dict:
-        return await self._async_request("GET", path, params=params)
+    # -------------------------------------------------------------- requests
 
-    async def _async_request(
-        self,
-        method: str,
-        path: str,
-        params: dict[str, Any] | None = None,
-        body: dict[str, Any] | None = None,
-    ) -> dict:
+    async def _async_request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        """The "response" part of an API answer."""
         token = await self._async_token()
-        session = async_get_clientsession(self._hass)
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/json",
-            "Reveal-User-Agent": USER_AGENT,
-        }
-        url = f"{API_BASE}/{path.lstrip('/')}"
-        async with session.request(
-            method, url, headers=headers, params=params, json=body
+        try:
+            status, payload = await self._async_send(method, path, token, **kwargs)
+            if status == HTTPStatus.UNAUTHORIZED:
+                token = await self._async_token(rejected=token)
+                status, payload = await self._async_send(method, path, token, **kwargs)
+        except (ClientError, TimeoutError, ValueError) as err:
+            raise RevealError(f"{path}: {type(err).__name__}: {err}") from err
+        if status in (
+            HTTPStatus.BAD_REQUEST,
+            HTTPStatus.FORBIDDEN,
+            HTTPStatus.NOT_FOUND,
+            HTTPStatus.CONFLICT,
+        ):
+            raise RevealRefusedError(f"{path}: HTTP {status}")
+        if status >= HTTPStatus.BAD_REQUEST:
+            raise RevealError(f"{path}: HTTP {status}")
+        response = payload.get("response") if isinstance(payload, dict) else None
+        if not isinstance(response, dict):
+            raise RevealError(f"{path}: unexpected answer")
+        return response
+
+    async def _async_send(
+        self, method: str, path: str, token: str, **kwargs: Any
+    ) -> tuple[int, Any]:
+        async with async_get_clientsession(self._hass).request(
+            method,
+            f"{API_BASE}/{path}",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json",
+                "Reveal-User-Agent": USER_AGENT,
+            },
+            timeout=_TIMEOUT,
+            **kwargs,
         ) as response:
-            if response.status == 401:
-                async with self._auth_lock:
-                    await self.async_authenticate()
-                assert self._cognito is not None
-                headers["Authorization"] = f"Bearer {self._cognito.access_token}"
-                async with session.request(
-                    method, url, headers=headers, params=params, json=body
-                ) as retry:
-                    retry.raise_for_status()
-                    return await retry.json()
-            response.raise_for_status()
-            return await response.json()
+            return response.status, await _json(response)
 
-    async def async_cameras(self) -> list[dict]:
-        payload = await self.async_get("cameras", {"size": 100, "page": 0})
-        return payload.get("response", {}).get("cameras", [])
+    async def async_cameras(self) -> list[dict[str, Any]]:
+        """The account's cameras."""
+        response = await self._async_request("GET", "cameras", params={"size": 100, "page": 0})
+        if not isinstance(response.get("cameras"), list):
+            # Not the same as "no cameras": entities must not disappear.
+            raise RevealError("cameras: no camera list in the answer")
+        return [camera for camera in _items(response, "cameras") if camera.get("cameraId")]
 
-    async def async_latest_photo(self, camera_id: str) -> dict | None:
-        payload = await self.async_get(
-            "photos/v2", {"size": 1, "cameraIds": camera_id}
-        )
-        photos = payload.get("response", {}).get("photos", [])
-        return photos[0] if photos else None
+    async def async_recent_media(
+        self, camera_id: str, size: int = 100, page: int = 0
+    ) -> list[dict[str, Any]]:
+        """A camera's photos, newest first."""
+        params: dict[str, Any] = {"size": size, "cameraIds": camera_id}
+        if page:
+            params["page"] = page
+        return _items(await self._async_request("GET", "photos/v2", params=params), "photos")
 
-    async def async_recent_media(self, camera_id: str, size: int = 100) -> list[dict]:
-        payload = await self.async_get(
-            "photos/v2", {"size": size, "cameraIds": camera_id}
-        )
-        return payload.get("response", {}).get("photos", [])
-
-    async def async_videos(self, page: int = 0, size: int = 50) -> list[dict]:
+    async def async_videos(self, page: int = 0, size: int = 50) -> list[dict[str, Any]]:
         """Uploaded videos, newest first. Reveal only uploads requested videos."""
-        payload = await self.async_get("videos", {"page": page, "size": size})
-        return payload.get("response", {}).get("videos", [])
+        params = {"page": page, "size": size}
+        return _items(await self._async_request("GET", "videos", params=params), "videos")
 
     async def async_request_video(self, photo_id: str) -> int:
         """Ask the camera to upload the video behind a photo; return how many
         requests Reveal refused (0 means accepted)."""
-        payload = await self._async_request(
-            "POST", "photos/batchVideoRequest", body={"photoIds": [photo_id]}
+        response = await self._async_request(
+            "POST", "photos/batchVideoRequest", json={"photoIds": [photo_id]}
         )
-        return int((payload.get("response") or {}).get("videosRefused") or 0)
+        return int(response.get("videosRefused") or 0)
 
     async def async_image(self, url: str) -> bytes:
-        session = async_get_clientsession(self._hass)
-        async with session.get(url) as response:
-            response.raise_for_status()
-            return await response.read()
+        """Download a photo or clip.
+
+        Errors name only the status: the link itself gives access to the file.
+        """
+        try:
+            async with async_get_clientsession(self._hass).get(
+                url, timeout=_DOWNLOAD_TIMEOUT
+            ) as response:
+                if response.status >= HTTPStatus.BAD_REQUEST:
+                    raise RevealError(f"download failed: HTTP {response.status}")
+                content = await response.read()
+        except (ClientError, TimeoutError) as err:
+            raise RevealError(f"download failed: {type(err).__name__}") from err
+        if not content:
+            raise RevealError("download failed: empty file")
+        return content
+
+
+async def _json(response: ClientResponse) -> Any:
+    if response.status >= HTTPStatus.BAD_REQUEST:
+        return None
+    return await response.json()
+
+
+def _items(response: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    return [item for item in response.get(key) or [] if isinstance(item, dict)]

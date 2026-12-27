@@ -1,4 +1,4 @@
-"""Classify archived photos: a local SpeciesNet server first, AI Task as fallback."""
+"""Decide what is in a photo or clip: local model first, AI Task for the rest."""
 
 from __future__ import annotations
 
@@ -6,20 +6,19 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 import logging
+from pathlib import Path
 from typing import Any
 
-from aiohttp import ClientError, ClientTimeout
+from aiohttp import ClientError, ClientResponse, ClientTimeout
 
+from homeassistant.components.ffmpeg import get_ffmpeg_manager
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .archive import (
-    FALSE_POSITIVES,
-    UNCERTAIN,
-    camera_reference,
-    category_folder,
-)
+from .archive import archive_location, camera_of, camera_reference
 from .const import (
+    CLASSIFIER_BUILT_IN,
+    CLASSIFIER_SERVER,
     CONF_ADMIN1_REGION,
     CONF_AI_INSTRUCTIONS,
     CONF_AI_TASK_ENTITY,
@@ -34,14 +33,30 @@ from .const import (
     DEFAULT_LABEL_ALIASES,
     DEFAULT_MIN_SCORE,
     DOMAIN,
-    archive_location,
+    classifier_mode,
 )
+from .labels import (
+    COMMON_LABELS,
+    FALSE_POSITIVES,
+    GENUS_NAMES,
+    UNCERTAIN,
+    category_folder,
+    common_name,
+    is_unsure,
+    parse_aliases,
+    simplify,
+    split_labels,
+)
+from .local_model import LocalModel, ModelError
+from .speciesnet.places import country_code, region_code
 
 _LOGGER = logging.getLogger(__name__)
 
 # A blank verdict is only trusted when no detection is even this likely.
 BLANK_MAX_DETECTION = 0.2
-HUMAN_MIN_DETECTION = 0.5
+# A person or animal the detector is this sure of counts, whatever else is there.
+MIN_DETECTION = 0.5
+AI_TIMEOUT = 180
 
 AI_INSTRUCTIONS = """\
 The first image is from a motion-triggered trail camera named {camera}. Most \
@@ -51,13 +66,15 @@ features such as a head, eyes, legs, fur, feathers or shell pattern. Rocks, \
 stumps, logs, wood chips, leaves, holes and shadows are not animals, and do not \
 guess at animals that could be hidden in a hole or shadow.{reference}{scene}{hint}
 
-Set category to the kinds of people and animals visible, as lowercase singular \
-common names (for example human, dog, deer, turtle, squirrel, bird, raccoon), \
-each kind once, joined by hyphens in alphabetical order, such as dog-human. Use \
-human for any person. If no person or animal is visible, set category to \
-falsepositives. Set confidence to high only when every subject is unmistakable, \
-otherwise medium or low. An empty scene is high confidence falsepositives. Set \
-subject to a short description and reason to one sentence explaining it.{extra}"""
+Set category to the kinds of people, animals and vehicles visible, as lowercase \
+singular common names (for example human, dog, deer, turtle, squirrel, bird, \
+raccoon), each kind once, joined by hyphens in alphabetical order, such as \
+dog-human. Write a name of several words with underscores, such as mountain_lion. \
+Use human for any person and vehicle for any car, truck, tractor, ATV or bike. If \
+nothing of this is visible, set category to falsepositives. Set confidence to high \
+only when every subject is unmistakable, otherwise medium or low. An empty scene is \
+high confidence falsepositives. Set subject to a short description and reason to \
+one sentence explaining it.{extra}"""
 
 AI_STRUCTURE = {
     "category": {
@@ -83,8 +100,18 @@ AI_STRUCTURE = {
 }
 
 
+class NotClassifiedError(Exception):
+    """Nobody could look at the file right now; it is worth trying again."""
+
+
+class NotReadyError(NotClassifiedError):
+    """The built-in model is still being set up: wait, this is not a failure."""
+
+
 @dataclass
 class Classification:
+    """What is in a photo or clip, and how that was decided."""
+
     category: str
     labels: list[str] = field(default_factory=list)
     notify: bool = False
@@ -92,11 +119,20 @@ class Classification:
     reason: str = ""
     source: str = "none"
     confidence: str = "low"
+    # Wider names of labels, such as {"robin": "bird"}, for the alert lists.
+    groups: dict[str, str] = field(default_factory=dict)
     local: dict[str, Any] | None = None
     ai_calls: int = 0
 
     def as_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        """The parts that are announced and stored."""
+        data = asdict(self)
+        del data["local"]
+        return data
+
+    @property
+    def is_sighting(self) -> bool:
+        return self.category not in (FALSE_POSITIVES, UNCERTAIN)
 
 
 def _text(value: Any) -> str:
@@ -104,32 +140,25 @@ def _text(value: Any) -> str:
     if isinstance(value, dict):
         return " ".join(_text(v) for v in value.values())
     if isinstance(value, (list, tuple)):
-        return " ".join(_text(v) for v in value)
+        return ", ".join(_text(v) for v in value)
     return "" if value is None else str(value)
 
 
-def _parse_list(value: str) -> set[str]:
-    return {item.strip().lower() for item in value.split(",") if item.strip()}
-
-
-def _parse_aliases(value: str) -> dict[str, str]:
-    aliases = {}
-    for pair in value.split(","):
-        if "=" in pair:
-            name, alias = pair.split("=", 1)
-            aliases[name.strip().lower()] = alias.strip().lower()
-    return aliases
-
-
 class MediaClassifier:
-    """Decide which folder an archived photo belongs in and whether to notify."""
+    """Decides which folder an archived photo belongs in."""
 
-    def __init__(self, hass: HomeAssistant, options: dict[str, Any]) -> None:
+    def __init__(
+        self, hass: HomeAssistant, options: dict[str, Any], model: LocalModel | None = None
+    ) -> None:
         self.hass = hass
-        self.url = (options.get(CONF_CLASSIFIER_URL) or "").rstrip("/")
+        mode = classifier_mode(options)
+        self.model = model if mode == CLASSIFIER_BUILT_IN else None
+        self.url = ""
+        if mode == CLASSIFIER_SERVER:
+            self.url = (options.get(CONF_CLASSIFIER_URL) or "").rstrip("/")
         self.token = options.get(CONF_CLASSIFIER_TOKEN) or ""
-        self.country = options.get(CONF_COUNTRY) or hass.config.country or ""
-        self.admin1 = options.get(CONF_ADMIN1_REGION) or ""
+        self.country = (options.get(CONF_COUNTRY) or hass.config.country or "").strip().upper()
+        self.region = (options.get(CONF_ADMIN1_REGION) or "").strip().upper()
         self.min_score = float(options.get(CONF_MIN_SCORE, DEFAULT_MIN_SCORE))
         self.ai_entity = options.get(CONF_AI_TASK_ENTITY) or ""
         self.ai_entity_strong = options.get(CONF_AI_TASK_ENTITY_STRONG) or ""
@@ -138,202 +167,285 @@ class MediaClassifier:
             folder: (camera.get(CONF_SCENE_NOTES) or "").strip()
             for folder, camera in (options.get(CONF_CAMERAS) or {}).items()
         }
-        # Called with (ok, error message) after each AI Task attempt.
+        self.aliases = parse_aliases(options.get(CONF_LABEL_ALIASES, DEFAULT_LABEL_ALIASES))
+        # Called with (ok, error message) after each AI Task attempt, and with
+        # (file name, error message or None) after each answer of the server.
         self.on_ai_result: Callable[[bool, str | None], None] | None = None
-        self.aliases = _parse_aliases(
-            options.get(CONF_LABEL_ALIASES, DEFAULT_LABEL_ALIASES)
-        )
-        # Keep load on the local model and the AI provider modest.
-        self._semaphore = asyncio.Semaphore(2)
+        self.on_server_result: Callable[[str, str | None], None] | None = None
+        # Whether the server answered its last health check (None: not known).
+        self.server_online: Callable[[], bool | None] = lambda: None
+        # Keep the load modest. Separate, so that a slow AI provider does not
+        # hold up photos the local model can settle.
+        self._local_slots = asyncio.Semaphore(2)
+        self._ai_slots = asyncio.Semaphore(2)
 
     @property
     def enabled(self) -> bool:
-        return bool(self.url or self.ai_entity)
+        """Whether anything is set up that can classify."""
+        return self.has_local or self.has_ai
+
+    @property
+    def has_local(self) -> bool:
+        return self.model is not None or bool(self.url)
+
+    @property
+    def has_ai(self) -> bool:
+        return bool(self.ai_entity or self.ai_entity_strong)
+
+    # ---------------------------------------------------------------- photos
 
     async def async_classify(self, relative: str) -> Classification:
-        """Classify a photo. `notify` here only means "this is a sighting";
-        per-camera rules and cooldowns are applied by the coordinator."""
-        async with self._semaphore:
-            result = await self._async_classify(relative)
-        result.notify = result.category not in (FALSE_POSITIVES, UNCERTAIN)
-        return result
+        """Classify a photo.
 
-    async def _async_classify(self, relative: str) -> Classification:
-        local = None
-        if self.url:
-            try:
-                local = await self._async_local(relative)
-            except (ClientError, TimeoutError, OSError) as err:
-                _LOGGER.warning("Local classifier unavailable for %s: %s", relative, err)
-            if local is not None:
-                decided = self._decide_local(local)
-                if decided is not None:
-                    return decided
-        if self.ai_entity:
-            result = await self._async_ai_tracked(self.ai_entity, relative, local)
-            if (
-                result.category == UNCERTAIN
-                and self.ai_entity_strong
-                and self.ai_entity_strong != self.ai_entity
-            ):
-                stronger = await self._async_ai_tracked(
-                    self.ai_entity_strong, relative, local
-                )
-                stronger.ai_calls += result.ai_calls
-                return stronger
-            return result
-        return Classification(
-            category=UNCERTAIN,
-            source="local" if local else "none",
-            local=local,
-            subject=(local or {}).get("common_name", ""),
-            reason="The local classifier was not confident and no AI fallback is set.",
-        )
-
-    async def async_local_video(self, relative: str) -> dict[str, Any] | None:
-        """Classify an archived video on the local server (frame sampling).
-
-        Returns None when no server is set or it is unreachable. The result
-        includes `frame_jpeg`, the deciding frame as base64.
+        `notify` here only means "this is a sighting"; per-camera rules and
+        cooldowns are applied by the coordinator. Raises NotClassifiedError
+        when neither the local model nor the AI could be asked.
         """
-        if not self.url:
-            return None
-        try:
-            async with self._semaphore:
-                return await self._async_post(relative, "/v1/classify_video", "video/mp4", 300)
-        except (ClientError, TimeoutError, OSError) as err:
-            _LOGGER.warning("Local classifier unavailable for video %s: %s", relative, err)
-            return None
+        local, problem = await self._async_local_photo(relative)
+        return await self._async_decide(relative, local, problem)
 
-    async def async_decide_video(
-        self, local: dict[str, Any] | None, frame_relative: str | None
-    ) -> Classification:
-        """Decide a video from its server result; ask AI about the deciding
-        frame (an archived JPEG) when the local model is not sure."""
-        async with self._semaphore:
-            result = None
-            if local is not None:
-                result = self._decide_local(local)
-                if result is not None:
-                    result.reason = result.reason.replace("Local model:", "Local model (video):", 1)
-            if result is None and self.ai_entity and frame_relative:
-                result = await self._async_ai_tracked(self.ai_entity, frame_relative, local)
-                if (
-                    result.category == UNCERTAIN
-                    and self.ai_entity_strong
-                    and self.ai_entity_strong != self.ai_entity
-                ):
-                    stronger = await self._async_ai_tracked(
-                        self.ai_entity_strong, frame_relative, local
-                    )
-                    stronger.ai_calls += result.ai_calls
-                    result = stronger
-            if result is None:
-                result = Classification(
-                    category=UNCERTAIN,
-                    source="local" if local else "none",
-                    local=local,
-                    subject=(local or {}).get("common_name", ""),
-                    reason="The local classifier was not confident about the video.",
-                )
-        result.notify = result.category not in (FALSE_POSITIVES, UNCERTAIN)
-        if result.local:
-            result.local = {k: v for k, v in result.local.items() if k != "frame_jpeg"}
-        return result
-
-    async def async_ask_ai(self, relative: str, *, strong: bool = True) -> Classification:
+    async def async_ask_ai(self, relative: str) -> Classification:
         """One AI opinion on a photo, preferring the stronger entity."""
-        entity = (self.ai_entity_strong if strong else "") or self.ai_entity
+        entity = self.ai_entity_strong or self.ai_entity
         if not entity:
             raise ValueError("No AI Task entity is set")
-        async with self._semaphore:
-            result = await self._async_ai_tracked(entity, relative, None)
-        result.notify = result.category not in (FALSE_POSITIVES, UNCERTAIN)
-        return result
+        return _finish(await self._async_ai_tracked(entity, relative, None))
 
-    def label_for(self, local: dict[str, Any]) -> str | None:
-        """Turn a SpeciesNet result into a short folder label, or None if too vague."""
-        common = (local.get("common_name") or "").lower()
-        if local.get("kind") == "unknown" or common in ("unknown", "no cv result"):
-            return None
-        if common in self.aliases:
-            return self.aliases[common]
-        taxonomy = local.get("taxonomy") or {}
-        if common in ("human", "vehicle", "bird"):
-            return common
-        if not taxonomy.get("genus") or common.endswith(" species"):
-            return None
-        word = common.split()[-1]
-        return self.aliases.get(word, word)
-
-    def _decide_local(self, local: dict[str, Any]) -> Classification | None:
-        score = local.get("score") or 0.0
-        detections = local.get("detections") or []
-        top_detection = max((d.get("confidence") or 0 for d in detections), default=0)
-        human = max(
-            (d.get("confidence") or 0 for d in detections if d.get("label") == "human"),
-            default=0,
-        )
-        common = local.get("common_name", "")
-        base = {"source": "local", "local": local, "confidence": f"{score:.2f}"}
-        if local.get("kind") == "unknown":
-            return None
-        if local.get("kind") == "blank":
-            if score >= self.min_score and top_detection < BLANK_MAX_DETECTION:
-                return Classification(
-                    category=FALSE_POSITIVES,
-                    subject="nothing",
-                    reason=f"Local model: blank ({score:.0%}).",
-                    **base,
-                )
-            return None
-        label = self.label_for(local)
-        if label is None or score < self.min_score:
-            return None
-        labels = [label]
-        if human >= HUMAN_MIN_DETECTION and "human" not in labels:
-            labels.append("human")
+    async def _async_decide(
+        self,
+        picture: str | None,
+        local: dict[str, Any] | None,
+        problem: Exception | None,
+        medium: str = "photo",
+    ) -> Classification:
+        """Take the local model's answer if it is sure, else ask the AI."""
+        if local is not None and (decided := self._decide_local(local, medium)):
+            return _finish(decided)
+        if picture and self.has_ai and not isinstance(problem, NotReadyError):
+            try:
+                result = await self._async_ai_opinions(picture, local)
+                if medium != "photo":
+                    result.reason = f"From the {medium}: {result.reason}"
+                return _finish(result)
+            except Exception as err:
+                if local is None:
+                    raise NotClassifiedError(f"{problem or 'AI Task'}; {err}") from err
+                raise NotClassifiedError(str(err)) from err
+        if local is None:
+            raise problem or NotClassifiedError("Nothing is set up that could look at it")
         return Classification(
-            category=category_folder("-".join(labels)),
-            labels=sorted(labels),
-            subject=common,
-            reason=f"Local model: {common} ({score:.0%}).",
-            **base,
+            category=UNCERTAIN,
+            source="local",
+            local=local,
+            subject=local.get("common_name") or "",
+            confidence=f"{local.get('score') or 0:.2f}",
+            reason=f"The local model was not confident about the {medium}.",
         )
 
-    async def _async_local(self, relative: str) -> dict[str, Any]:
-        return await self._async_post(relative, "/v1/classify", "image/jpeg", 60)
+    # ----------------------------------------------------------- local model
 
-    async def _async_post(
-        self, relative: str, path: str, content_type: str, timeout: int
-    ) -> dict[str, Any]:
+    async def _async_local_photo(
+        self, relative: str
+    ) -> tuple[dict[str, Any] | None, Exception | None]:
+        """(answer of the local model, or why there is none)."""
+        path = await self._async_path(relative)
+        if self.model:
+            return await self._async_built_in(self.model.async_photo(path, *self._place()))
+        if self.url:
+            return await self._async_server(path, "/v1/classify", "image/jpeg", 60)
+        return None, None
+
+    async def async_local_clip(
+        self, relative: str
+    ) -> tuple[dict[str, Any] | None, Exception | None]:
+        """The local model's answer for a clip, from several of its frames.
+
+        It includes `frame_jpeg`, the most telling frame as base64.
+        """
+        path = await self._async_path(relative)
+        if self.model:
+            ffmpeg = get_ffmpeg_manager(self.hass).binary
+            return await self._async_built_in(self.model.async_clip(path, ffmpeg, *self._place()))
+        if self.url:
+            return await self._async_server(path, "/v1/classify_video", "video/mp4", 300)
+        return None, None
+
+    async def _async_path(self, relative: str) -> Path:
+        """Where a file is. It must exist: a photo that somebody moved is no
+        reason to think that the classifier has a problem."""
         _, root = archive_location(self.hass)
-        content = await self.hass.async_add_executor_job(
-            (root / relative).resolve().read_bytes
-        )
-        params = {k: v for k, v in (("country", self.country), ("admin1_region", self.admin1)) if v}
+        path = root / relative
+        if not await self.hass.async_add_executor_job(path.is_file):
+            raise FileNotFoundError(relative)
+        return path
+
+    async def async_decide_clip(
+        self, local: dict[str, Any] | None, problem: Exception | None, frame: str | None
+    ) -> Classification:
+        """Decide a clip from the local answer; ask the AI about its most
+        telling frame (an archived JPEG) when the local model is not sure."""
+        return await self._async_decide(frame, local, problem, "clip")
+
+    def _place(self) -> tuple[str | None, str | None]:
+        """Country and state in the codes that the built-in model knows."""
+        country = country_code(self.country)
+        return country, region_code(self.region) if country == "USA" else None
+
+    async def _async_built_in(self, call: Any) -> tuple[dict[str, Any] | None, Exception | None]:
+        if not self.model.ready:
+            call.close()
+            if self.model.failed:
+                return None, NotClassifiedError(f"Built-in model: {self.model.error}")
+            return None, NotReadyError("The built-in model is still being set up")
+        try:
+            return await call, None
+        except ModelError as err:
+            _LOGGER.warning("Built-in model: %s", err)
+            return None, NotClassifiedError(f"Built-in model: {err}")
+
+    async def _async_server(
+        self, path: Path, endpoint: str, content_type: str, timeout: int
+    ) -> tuple[dict[str, Any] | None, Exception | None]:
+        if self.server_online() is False:  # Checked every minute.
+            return None, NotClassifiedError("The classifier server is offline")
+        content = await self.hass.async_add_executor_job(path.read_bytes)
+        params = {"country": self.country, "admin1_region": self.region}
         headers = {"Content-Type": content_type}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
-        session = async_get_clientsession(self.hass)
-        async with session.post(
-            f"{self.url}{path}",
-            data=content,
-            params=params,
-            headers=headers,
-            timeout=ClientTimeout(total=timeout),
-        ) as response:
-            response.raise_for_status()
-            return await response.json()
+        try:
+            async with (
+                self._local_slots,
+                async_get_clientsession(self.hass).post(
+                    f"{self.url}{endpoint}",
+                    data=content,
+                    params={key: value for key, value in params.items() if value},
+                    headers=headers,
+                    timeout=ClientTimeout(total=timeout, connect=10),
+                ) as response,
+            ):
+                # It is there, so this is no outage but a matter of its settings.
+                refusal = await _refusal(response) if response.status >= 400 else None
+                answer = None if refusal else await response.json()
+            if not refusal and not isinstance(answer, dict):
+                refusal = "unexpected answer"
+        except (ClientError, TimeoutError, OSError, ValueError) as err:
+            reason = str(err) or type(err).__name__
+        else:
+            if self.on_server_result:
+                self.on_server_result(path.name, refusal)
+            if refusal is None:
+                return answer, None
+            reason = refusal
+        _LOGGER.warning("The classifier server did not classify %s: %s", path.name, reason)
+        return None, NotClassifiedError(f"Classifier server: {reason}")
+
+    def label_for(self, subject: dict[str, Any]) -> str | None:
+        """Turn a SpeciesNet answer into a short label, or None if too vague."""
+        name = (subject.get("common_name") or "").lower()
+        if subject.get("kind") in ("blank", "unknown") or name in ("", "unknown", "no cv result"):
+            return None
+        if name in self.aliases:
+            return category_folder(self.aliases[name])
+        if name in ("human", "vehicle", "bird"):
+            return name
+        genus = (subject.get("taxonomy") or {}).get("genus") or ""
+        if name.endswith(" species"):
+            return GENUS_NAMES.get(genus or name.removesuffix(" species"))
+        if not genus:
+            return None
+        short = common_name(name)
+        return category_folder(self.aliases.get(short, short))
+
+    def _decide_local(self, local: dict[str, Any], medium: str) -> Classification | None:
+        """The local model's verdict, or None when it is not sure enough."""
+        # A clip's answer lists its frames, a photo's its animals and people.
+        frames = [f for f in local.get("frames") or [] if isinstance(f, dict)] or [local]
+        labels: dict[str, float] = {}
+        groups: dict[str, str] = {}
+        for frame in (local, *frames):
+            for subject in frame.get("subjects") or [frame]:
+                score = subject.get("score") or 0
+                label = self.label_for(subject)
+                if label is None or score < self.min_score:
+                    continue
+                labels[label] = max(score, labels.get(label, 0))
+                # Whoever wants no alerts for birds still wants them for turkeys.
+                bird = (subject.get("taxonomy") or {}).get("class") == "aves"
+                if bird and label not in COMMON_LABELS:
+                    groups[label] = "bird"
+        seen = _detected(local)
+        name, score = local.get("common_name") or "", local.get("score") or 0
+        prefix = "Local model" if medium == "photo" else f"Local model, from the {medium}"
+        base = {"source": "local", "local": local, "confidence": f"{score:.2f}"}
+        if labels:
+            if seen["human"] >= MIN_DETECTION:
+                labels.setdefault("human", seen["human"])
+            only_people = not labels.keys() - {"human", "vehicle"}
+            if only_people and seen["animal"] >= MIN_DETECTION and self.has_ai:
+                return None  # There is also an animal, which only the AI can name.
+            best = f"{name} ({score:.0%})" if self.label_for(local) in labels else ""
+            others = ", ".join(sorted(labels))
+            return Classification(
+                category=category_folder(labels),
+                labels=sorted(labels),
+                subject=name if len(labels) == 1 and best else others.replace("_", " "),
+                reason=f"{prefix}: {best if len(labels) == 1 and best else others}.",
+                groups=groups,
+                **base,
+            )
+        if (
+            score >= self.min_score
+            and max(seen.values()) < BLANK_MAX_DETECTION
+            and all(frame.get("kind") == "blank" for frame in (local, *frames))
+        ):
+            return Classification(
+                category=FALSE_POSITIVES,
+                subject="nothing",
+                reason=f"{prefix}: blank ({score:.0%}).",
+                **base,
+            )
+        return None
+
+    # -------------------------------------------------------------------- AI
+
+    async def _async_ai_opinions(
+        self, relative: str, local: dict[str, Any] | None
+    ) -> Classification:
+        """Ask the AI, and the stronger one when the first is unsure or fails."""
+        entities = [e for e in dict.fromkeys((self.ai_entity, self.ai_entity_strong)) if e]
+        first: Classification | None = None
+        for entity in entities:
+            last = entity == entities[-1]
+            try:
+                result = await self._async_ai_tracked(entity, relative, local)
+            except Exception:
+                if not last:
+                    continue
+                if first is None:
+                    raise
+                return first  # An unsure answer is better than none.
+            if first is not None:
+                result.ai_calls += first.ai_calls
+            sure = result.category != UNCERTAIN and (
+                result.confidence == "high" or result.category != FALSE_POSITIVES
+            )
+            if sure or last:
+                return result
+            first = result
+        raise NotClassifiedError("No AI Task entity is set")
 
     async def _async_ai_tracked(
         self, entity_id: str, relative: str, local: dict[str, Any] | None
     ) -> Classification:
         try:
-            result = await self._async_ai(entity_id, relative, local)
+            async with self._ai_slots, asyncio.timeout(AI_TIMEOUT):
+                result = await self._async_ai(entity_id, relative, local)
+        except FileNotFoundError:
+            raise
         except Exception as err:
             if self.on_ai_result:
-                self.on_ai_result(False, f"{entity_id}: {err}")
+                self.on_ai_result(False, f"{entity_id}: {err or type(err).__name__}")
             raise
         if self.on_ai_result:
             self.on_ai_result(True, None)
@@ -343,23 +455,25 @@ class MediaClassifier:
         self, entity_id: str, relative: str, local: dict[str, Any] | None
     ) -> Classification:
         _, root = archive_location(self.hass)
-        camera_folder = relative.split("/", 1)[0]
+        camera_folder = camera_of(relative)
         references, scene_file = await self.hass.async_add_executor_job(
             camera_reference, root, camera_folder
         )
         scene = self.scene_notes.get(camera_folder) or scene_file
         hint = ""
         if local and local.get("kind") != "blank":
+            score = local.get("score") or 0
+            sure = "not specific enough" if score >= self.min_score else "with low confidence"
             hint = (
-                f" A local wildlife model suggested '{local.get('common_name')}' with "
-                f"low confidence ({(local.get('score') or 0):.0%}); verify it yourself."
+                f" A local wildlife model suggested '{local.get('common_name')}' "
+                f"({score:.0%}, {sure}); verify it yourself."
             )
         instructions = AI_INSTRUCTIONS.format(
             camera=camera_folder.replace("_", " "),
             reference=(
                 " The following image(s) are reference photos of the same scene with "
                 "nothing in it. Anything that also appears in a reference is "
-                "background; only report people or animals that are not in it."
+                "background; only report people, animals and vehicles that are not in it."
                 if references
                 else ""
             ),
@@ -367,10 +481,6 @@ class MediaClassifier:
             hint=hint,
             extra=f"\n\n{self.ai_extra}" if self.ai_extra else "",
         )
-        attachments = [
-            {"media_content_id": f"media-source://{DOMAIN}/{path}", "media_content_type": "image/jpeg"}
-            for path in [relative, *references]
-        ]
         response = await self.hass.services.async_call(
             "ai_task",
             "generate_data",
@@ -379,27 +489,82 @@ class MediaClassifier:
                 "task_name": "Classify trail camera photo",
                 "instructions": instructions,
                 "structure": AI_STRUCTURE,
-                "attachments": attachments,
+                "attachments": [
+                    {
+                        "media_content_id": f"media-source://{DOMAIN}/{path}",
+                        "media_content_type": (
+                            "image/png" if path.lower().endswith(".png") else "image/jpeg"
+                        ),
+                    }
+                    for path in [relative, *references]
+                ],
             },
             blocking=True,
             return_response=True,
         )
-        data = (response or {}).get("data") or {}
+        data = (response or {}).get("data")
         _LOGGER.debug("AI Task result for %s: %r", relative, data)
+        nothing_detected = bool(local) and max(_detected(local).values()) < BLANK_MAX_DETECTION
+        return self._read_ai(data, nothing_detected)
+
+    def _read_ai(self, data: Any, nothing_detected: bool) -> Classification:
+        """Turn an AI answer into a verdict; anything doubtful goes to review."""
         if not isinstance(data, dict):
             data = {}
-        confidence = _text(data.get("confidence", "low")).strip().lower()
-        category = category_folder(_text(data.get("category")))
-        if category != FALSE_POSITIVES and confidence != "high":
-            category = UNCERTAIN
-        labels = [] if category in (FALSE_POSITIVES, UNCERTAIN) else category.split("-")
-        return Classification(
-            category=category,
+        elif "category" not in data and len(data) == 1:
+            inner = next(iter(data.values()))  # The whole answer came back wrapped.
+            data = inner if isinstance(inner, dict) else data
+        answer = _text(data.get("category")).strip()
+        confidence = _text(data.get("confidence")).strip().lower() or "low"
+        names = split_labels(answer, self.aliases)
+        labels = sorted({simplify(name) for name in names})
+        result = Classification(
+            category=category_folder(labels),
             labels=labels,
             subject=_text(data.get("subject")),
             reason=_text(data.get("reason")),
             source="ai",
             confidence=confidence,
-            local=local,
             ai_calls=1,
         )
+        doubtful = (
+            not answer
+            # A sentence instead of names, such as "no sign of a deer".
+            or any(name.count("_") > 3 for name in names)
+            or len(result.category) > 80
+            or any(is_unsure(label) for label in labels)
+            or not (
+                confidence == "high"
+                # Two who are only fairly sure that nothing is there will do.
+                or (not labels and nothing_detected and confidence == "medium")
+            )
+        )
+        if doubtful:
+            result.category, result.labels = UNCERTAIN, []
+            result.reason = result.reason or "The AI gave no usable answer."
+        return result
+
+
+async def _refusal(response: ClientResponse) -> str:
+    """Why the server refuses a request, in its own words if it has any."""
+    try:
+        detail = (await response.json(content_type=None))["detail"]
+    except (ClientError, ValueError, KeyError, TypeError):
+        detail = response.reason
+    return f"HTTP {response.status}: {detail}"[:200]
+
+
+def _detected(local: dict[str, Any]) -> dict[str, float]:
+    """How sure the local model's detector is of each kind, in any frame."""
+    seen = {"animal": 0.0, "human": 0.0, "vehicle": 0.0}
+    for frame in (local, *(local.get("frames") or [])):
+        for detection in (frame.get("detections") or []) if isinstance(frame, dict) else []:
+            kind = detection.get("label")
+            if kind in seen:
+                seen[kind] = max(seen[kind], detection.get("confidence") or 0)
+    return seen
+
+
+def _finish(result: Classification) -> Classification:
+    result.notify = result.is_sighting
+    return result

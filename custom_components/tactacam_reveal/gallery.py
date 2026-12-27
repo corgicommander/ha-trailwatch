@@ -1,0 +1,399 @@
+"""The gallery page: list the archive, make small pictures, pack downloads."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import Counter
+from collections.abc import Iterable, Iterator
+from datetime import datetime, timedelta
+from http import HTTPStatus
+from pathlib import Path
+import secrets
+import struct
+import time
+from typing import Any, NamedTuple
+import zlib
+
+from aiohttp import web
+import voluptuous as vol
+
+from homeassistant.components import websocket_api
+from homeassistant.components.http.auth import async_sign_path
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.http import KEY_HASS, HomeAssistantView
+
+from .archive import (
+    EVERYTHING,
+    SIGHTINGS,
+    UNSORTED,
+    VIDEO,
+    Item,
+    archive_location,
+    capture_time,
+    friendly_name,
+    locate_media,
+    photo_of,
+    scan,
+    shrink,
+    thumbnail_folder,
+    video_of,
+)
+from .const import DOMAIN
+from .coordinator import coordinators
+from .labels import FALSE_POSITIVES, UNCERTAIN, labels_of, pretty_category
+from .photo_page import may_control
+from .videos import async_frame
+
+PAGE_SIZE = 60
+THUMBNAIL_SIZE = 480
+# A plain zip file cannot be larger, and no phone wants more at once.
+MAX_BYTES = 4_000_000_000
+MAX_FILES = 5000
+DOWNLOAD_TIME = timedelta(hours=1)
+DATA_DOWNLOADS = f"{DOMAIN}_downloads"
+
+
+def _titles(hass: HomeAssistant) -> dict[str, str]:
+    """Camera folder -> name of the camera."""
+    return {
+        folder: coordinator.camera_title(folder)
+        for coordinator in coordinators(hass)
+        for folder in coordinator.folders.values()
+    }
+
+
+# --------------------------------------------------------------------- listing
+
+FILTER = {
+    vol.Optional("camera"): vol.Any(None, str),
+    vol.Optional("what", default=SIGHTINGS): str,
+    vol.Optional("videos", default=False): bool,
+    # Only what was taken on this day or earlier.
+    vol.Optional("until"): vol.Any(None, vol.Match(r"^\d{4}-\d{2}-\d{2}$")),
+}
+
+
+def _select(items: Iterable[Item], wanted: dict[str, Any]) -> list[Item]:
+    camera, until = wanted.get("camera"), wanted.get("until")
+    return [
+        item
+        for item in items
+        if (not camera or item.camera == camera)
+        and (not wanted["videos"] or item.has_clip)
+        and (not until or item.taken[:10] <= until)
+        and item.is_in(wanted["what"])
+    ]
+
+
+def _counts(items: list[Item], wanted: dict[str, Any]) -> dict[str, Any]:
+    """How much there is to see with every other choice of one filter."""
+    here = _select(items, {**wanted, "what": EVERYTHING})
+    labels = Counter(label for item in here for label in labels_of(item.folder))
+    groups = (SIGHTINGS, UNCERTAIN, FALSE_POSITIVES, UNSORTED, EVERYTHING)
+    anywhere = _select(items, {**wanted, "camera": None})
+    return {
+        "labels": dict(sorted(labels.items())),
+        "groups": {group: sum(item.is_in(group) for item in here) for group in groups},
+        "cameras": dict(sorted(Counter(item.camera for item in anywhere).items())),
+    }
+
+
+def _to_do(hass: HomeAssistant, items: list[Item]) -> dict[str, Any]:
+    """What could be done to see more: sort photos, and fetch older ones."""
+    sortable = 0
+    for coordinator in coordinators(hass):
+        if not coordinator.classifier.enabled or coordinator.sorter.batch_running:
+            continue
+        cameras = set(coordinator.own_folders(classified=True))
+        sortable += sum(
+            item.has_photo
+            and item.camera in cameras
+            and item.is_in(UNSORTED)
+            # These are sorted without being asked for.
+            and item.path not in coordinator.sorter.waiting
+            for item in items
+        )
+    return {"sortable": sortable, "older": any(c.older_possible for c in coordinators(hass))}
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/gallery",
+        **FILTER,
+        # Where the previous page ended.
+        vol.Optional("after"): vol.Any(None, vol.All([str], vol.Length(min=3, max=3))),
+        vol.Optional("limit", default=PAGE_SIZE): vol.All(int, vol.Range(min=1, max=200)),
+    }
+)
+@websocket_api.async_response
+async def ws_gallery(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """One page of the archive."""
+    _, root = archive_location(hass)
+    items = await hass.async_add_executor_job(scan, root)
+    selected = _select(items, msg)
+    page = selected
+    if after := msg.get("after"):
+        page = [item for item in selected if item[:3] < tuple(after)]
+    page, more = page[: msg["limit"]], len(page) > msg["limit"]
+
+    def sign(item: Item) -> str:
+        return async_sign_path(
+            hass,
+            f"/api/{DOMAIN}/thumbnail/{item.camera}/{item.name}",
+            timedelta(hours=12),
+            refresh_token_id=connection.refresh_token_id,
+        )
+
+    result: dict[str, Any] = {
+        "items": [
+            {
+                "camera": item.camera,
+                "file": item.name,
+                "category": pretty_category(item.folder) if item.folder else "Not sorted yet",
+                "taken": item.taken or None,
+                "video": item.has_clip,
+                "thumbnail": sign(item),
+            }
+            for item in page
+        ],
+        "after": list(page[-1][:3]) if page and more else None,
+        "total": len(selected),
+    }
+    if not after:
+        result["counts"] = _counts(items, msg)
+        result["titles"] = _titles(hass)
+        if may_control(hass, connection.user):
+            result |= _to_do(hass, items)
+    connection.send_result(msg["id"], result)
+
+
+# ------------------------------------------------------------------ thumbnails
+
+
+def _read(path: Path) -> bytes | None:
+    return path.read_bytes() if path.is_file() else None
+
+
+class ThumbnailView(HomeAssistantView):
+    """A small version of a photo, or of a frame when there is only a clip."""
+
+    url = f"/api/{DOMAIN}/thumbnail/{{camera}}/{{file}}"
+    name = f"api:{DOMAIN}:thumbnail"
+
+    def __init__(self) -> None:
+        self._slots = asyncio.Semaphore(3)
+
+    async def get(self, request: web.Request, camera: str, file: str) -> web.Response:
+        """Answer from the cache, or make the picture now."""
+        hass = request.app[KEY_HASS]
+        _, root = archive_location(hass)
+        path = await hass.async_add_executor_job(locate_media, root, f"{camera}/{file}")
+        if path is None:
+            return web.Response(status=HTTPStatus.NOT_FOUND)
+        folder = thumbnail_folder(hass)
+        # `path` is inside the archive, so these two names are safe.
+        target = folder / path.relative_to(root.resolve()).parts[0] / f"{path.name}.jpg"
+        content = await hass.async_add_executor_job(_read, target)
+        if content is None:
+            async with self._slots:
+                picture: Path | bytes | None = path
+                if path.name.endswith(VIDEO):
+                    picture = await async_frame(hass, path)
+                if picture is None:
+                    return web.Response(status=HTTPStatus.NOT_FOUND)
+                try:
+                    content = await hass.async_add_executor_job(
+                        shrink, picture, target, THUMBNAIL_SIZE
+                    )
+                except (OSError, ValueError):  # Not a picture after all.
+                    return web.Response(status=HTTPStatus.NOT_FOUND)
+        return web.Response(
+            body=content,
+            content_type="image/jpeg",
+            headers={"Cache-Control": "private, max-age=604800, immutable"},
+        )
+
+
+# ------------------------------------------------------------------- downloads
+
+
+class Packed(NamedTuple):
+    """A file for the zip: where it is, its size, and its name in there."""
+
+    source: str
+    size: int
+    name: str
+    taken: datetime | None
+
+
+def _pack(
+    root: Path, items: list[Item], titles: dict[str, str], *, photos: bool, videos: bool
+) -> list[Packed]:
+    """What goes into the zip, with a unique name for every file."""
+    base = root.resolve()
+    used: Counter[str] = Counter()
+    packed = []
+    for item in items:
+        title = titles.get(item.camera) or item.camera.replace("_", " ")
+        name = friendly_name(title, item.name, item.folder)
+        used[name] += 1
+        if used[name] > 1:
+            name += f" ({used[name]})"
+        for wanted, there, relative, ending in (
+            (photos, item.has_photo, photo_of(item.path), ".jpg"),
+            (videos, item.has_clip, video_of(item.path), ".mp4"),
+        ):
+            if wanted and there:
+                path = base / relative
+                packed.append(
+                    Packed(relative, path.stat().st_size, name + ending, capture_time(item.stem))
+                )
+    return packed
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/download",
+        # Either single items as [camera, file], or everything a filter shows.
+        vol.Exclusive("items", "what_to_pack"): vol.All(
+            [vol.All([str], vol.Length(min=2, max=2))], vol.Length(max=MAX_FILES)
+        ),
+        vol.Exclusive("filter", "what_to_pack"): FILTER,
+        vol.Optional("photos", default=True): bool,
+        vol.Optional("videos", default=True): bool,
+        # Only count, for the question what to download.
+        vol.Optional("dry_run", default=False): bool,
+    }
+)
+@websocket_api.async_response
+async def ws_download(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Prepare a zip with photos and clips; answer with a link to it."""
+    _, root = archive_location(hass)
+    titles = _titles(hass)
+
+    def prepare() -> list[Packed]:
+        items = scan(root)
+        if "items" in msg:
+            chosen = {tuple(item) for item in msg["items"]}
+            items = [item for item in items if (item.camera, item.name) in chosen]
+        else:
+            items = _select(items, msg.get("filter") or {"what": SIGHTINGS, "videos": False})
+        return _pack(root, items, titles, photos=msg["photos"], videos=msg["videos"])
+
+    files = await hass.async_add_executor_job(prepare)
+    size = sum(file.size for file in files)
+    result: dict[str, Any] = {
+        "photos": sum(file.name.endswith(".jpg") for file in files),
+        "videos": sum(file.name.endswith(".mp4") for file in files),
+        "bytes": size,
+    }
+    if msg["dry_run"]:
+        connection.send_result(msg["id"], result)
+        return
+    if not files:
+        connection.send_error(msg["id"], "nothing", "There is nothing to download")
+        return
+    if size > MAX_BYTES or len(files) > MAX_FILES:
+        connection.send_error(
+            msg["id"], "too_much", "That is too much at once. Choose fewer photos or videos."
+        )
+        return
+    downloads: dict[str, tuple[float, list[Packed]]] = hass.data.setdefault(DATA_DOWNLOADS, {})
+    oldest = time.monotonic() - DOWNLOAD_TIME.total_seconds()
+    for key in [key for key, (made, _) in downloads.items() if made < oldest]:
+        del downloads[key]
+    key = secrets.token_urlsafe(16)
+    downloads[key] = time.monotonic(), files
+    result["name"] = f"Trail cameras {datetime.now():%Y-%m-%d %H-%M}.zip"
+    result["url"] = async_sign_path(
+        hass,
+        f"/api/{DOMAIN}/download/{key}",
+        DOWNLOAD_TIME,
+        refresh_token_id=connection.refresh_token_id,
+    )
+    connection.send_result(msg["id"], result)
+
+
+# Photos and clips are compressed already, so the zip only wraps them. Written
+# here instead of with zipfile, which cannot tell the size of the whole file
+# before it has written it: without it there is no progress on the phone.
+_LOCAL = struct.Struct("<4s5H3L2H")
+_CENTRAL = struct.Struct("<4s6H3L5H2L")
+_END = struct.Struct("<4s4H2LH")
+_UTF8 = 0x800
+
+
+def zip_size(files: list[Packed]) -> int:
+    """The exact size of the zip."""
+    names = sum(len(file.name.encode()) for file in files)
+    headers = len(files) * (_LOCAL.size + _CENTRAL.size) + 2 * names
+    return headers + sum(file.size for file in files) + _END.size
+
+
+def zip_parts(root: Path, files: list[Packed]) -> Iterator[bytes]:
+    """The zip, one file at a time. Raises OSError when a file has changed."""
+    directory = b""
+    offset = 0
+    for file in files:
+        # Found by name: it may have been sorted since the list was made.
+        path = locate_media(root, file.source)
+        content = path.read_bytes() if path else b""
+        if len(content) != file.size:
+            raise OSError(f"{file.source} has changed")
+        name = file.name.encode()
+        taken = file.taken or datetime(1980, 1, 1)
+        clock = taken.hour << 11 | taken.minute << 5 | taken.second // 2
+        date = max(taken.year - 1980, 0) << 9 | taken.month << 5 | taken.day
+        check = zlib.crc32(content)
+        common = (clock, date, check, file.size, file.size, len(name), 0)
+        yield _LOCAL.pack(b"PK\3\4", 20, _UTF8, 0, *common) + name
+        yield content
+        directory += _CENTRAL.pack(b"PK\1\2", 20, 20, _UTF8, 0, *common, 0, 0, 0, 0, offset) + name
+        offset += _LOCAL.size + len(name) + file.size
+    count = len(files)
+    yield directory
+    yield _END.pack(b"PK\5\6", 0, 0, count, count, len(directory), offset, 0)
+
+
+class DownloadView(HomeAssistantView):
+    """Sends a prepared zip without storing it anywhere."""
+
+    url = f"/api/{DOMAIN}/download/{{key}}"
+    name = f"api:{DOMAIN}:download"
+
+    async def get(self, request: web.Request, key: str) -> web.StreamResponse:
+        """Pack while sending."""
+        hass = request.app[KEY_HASS]
+        made, files = hass.data.get(DATA_DOWNLOADS, {}).get(key, (0, None))
+        if files is None or time.monotonic() - made > DOWNLOAD_TIME.total_seconds():
+            return web.Response(
+                status=HTTPStatus.NOT_FOUND, text="This download is no longer available."
+            )
+        _, root = archive_location(hass)
+        response = web.StreamResponse(
+            headers={
+                "Content-Type": "application/zip",
+                "Content-Length": str(zip_size(files)),
+                "Content-Disposition": 'attachment; filename="Trail cameras.zip"',
+                "Cache-Control": "no-store",
+            }
+        )
+        await response.prepare(request)
+        parts = zip_parts(root, files)
+        while (part := await hass.async_add_executor_job(next, parts, None)) is not None:
+            await response.write(part)
+        await response.write_eof()
+        return response
+
+
+@callback
+def async_register(hass: HomeAssistant) -> None:
+    """Register the commands and links of the gallery."""
+    websocket_api.async_register_command(hass, ws_gallery)
+    websocket_api.async_register_command(hass, ws_download)
+    hass.http.register_view(ThumbnailView())
+    hass.http.register_view(DownloadView())

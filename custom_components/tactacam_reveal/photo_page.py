@@ -1,76 +1,91 @@
 """The photo page that phone alerts open: /tactacam-photo?camera=<folder>&file=<name>.
 
 Plain query parameters (no percent-encoding) survive the iOS app's link
-handling, unlike media-browser deep links. The page itself is the
-`tactacam-photo-panel` element in www/tactacam-review-card.js.
+handling, unlike media-browser deep links. The page itself is
+www/photo-page.js; the gallery and the review card use the commands here too.
 """
 
 from __future__ import annotations
 
 from datetime import timedelta
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import voluptuous as vol
 
-from homeassistant.components import websocket_api
+from homeassistant.auth.models import User
+from homeassistant.auth.permissions.const import POLICY_CONTROL
+from homeassistant.components import panel_custom, websocket_api
 from homeassistant.components.http.auth import async_sign_path
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
 
-from .archive import capture_date, media_url_path, pretty_category
-from .const import DOMAIN, archive_location, locate_media
+from .archive import (
+    PHOTO,
+    archive_location,
+    camera_of,
+    capture_time,
+    folder_of,
+    friendly_name,
+    locate_relative,
+    media_url_path,
+    video_of,
+)
+from .const import DOMAIN
+from .labels import pretty_category
+
+if TYPE_CHECKING:
+    from .coordinator import RevealCoordinator
 
 PANEL_PATH = "tactacam-photo"
 SAFE_NAME = re.compile(r"[\w.-]+")
+PHOTO_SCHEMA = {vol.Required("camera"): str, vol.Required("file"): str}
 
 
 def photo_page_path(relative: str) -> str:
     """Frontend path of the photo page for an archived photo."""
-    camera, _, rest = relative.partition("/")
-    return f"/{PANEL_PATH}?camera={camera}&file={rest.rsplit('/', 1)[-1]}"
+    return f"/{PANEL_PATH}?camera={camera_of(relative)}&file={relative.rsplit('/', 1)[-1]}"
 
 
 def _photo_id(name: str) -> str | None:
     """Reveal photo id from '<date>_<time>_<photo id>_photo.jpg'."""
-    parts = name.removesuffix("_photo.jpg").split("_", 2)
+    parts = name.removesuffix(PHOTO).split("_", 2)
     return parts[2] if len(parts) == 3 else None
 
 
-def _coordinator(hass: HomeAssistant):
-    coordinators = list(hass.data.get(DOMAIN, {}).values())
-    return coordinators[0] if coordinators else None
+def _coordinator(hass: HomeAssistant, camera: str) -> RevealCoordinator | None:
+    from .coordinator import coordinator_of
+
+    return coordinator_of(hass, camera)
 
 
 async def _async_locate(hass: HomeAssistant, camera: str, file: str) -> str | None:
     if not (SAFE_NAME.fullmatch(camera) and SAFE_NAME.fullmatch(file)):
         return None
     _, root = archive_location(hass)
-    path = await hass.async_add_executor_job(locate_media, root, f"{camera}/{file}")
-    return path.relative_to(root.resolve()).as_posix() if path else None
+    return await hass.async_add_executor_job(locate_relative, root, f"{camera}/{file}")
 
 
-def _video_state(coordinator, relative: str, name: str) -> str:
-    """none | available | requested | waiting | downloaded."""
-    if "-V-" not in name:
-        return "none"
-    videos = coordinator.videos if coordinator else None
-    photo_id = _photo_id(name)
-    if videos and videos.pending and videos.pending.get("photo_id") == photo_id:
-        return "requested"
-    if videos and any(q.get("photo_id") == photo_id for q in videos.queue):
-        return "waiting"
-    return "available"
+def may_control(hass: HomeAssistant, user: User) -> bool:
+    """Whether a user may sort photos and request videos: the same as for
+    the review entities, so that a read-only account stays read-only."""
+    if user.is_admin:
+        return True
+    registry = er.async_get(hass)
+    return any(
+        entity.translation_key == "review_sort_as"
+        and user.permissions.check_entity(entity.entity_id, POLICY_CONTROL)
+        for entity in registry.entities.values()
+        if entity.platform == DOMAIN
+    )
 
 
-@websocket_api.websocket_command(
-    {
-        vol.Required("type"): f"{DOMAIN}/photo",
-        vol.Required("camera"): str,
-        vol.Required("file"): str,
-    }
-)
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/photo", **PHOTO_SCHEMA})
 @websocket_api.async_response
-async def ws_photo(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+async def ws_photo(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
     """Where a photo is now (it may have been sorted), with signed links."""
     relative = await _async_locate(hass, msg["camera"], msg["file"])
     if relative is None:
@@ -78,8 +93,13 @@ async def ws_photo(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None
         return
     _, root = archive_location(hass)
     name = relative.rsplit("/", 1)[-1]
-    video_relative = relative.removesuffix("_photo.jpg") + "_video.mp4"
-    has_video = await hass.async_add_executor_job((root / video_relative).is_file)
+    clip = video_of(relative)
+    has_photo = relative.endswith(PHOTO)
+    has_clip = await hass.async_add_executor_job((root / clip).is_file)
+    camera, folder = camera_of(relative), folder_of(relative)
+    coordinator = _coordinator(hass, camera)
+    title = coordinator.camera_title(camera) if coordinator else camera.replace("_", " ")
+    taken = capture_time(name)
 
     def sign(path: str) -> str:
         return async_sign_path(
@@ -89,70 +109,169 @@ async def ws_photo(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None
             refresh_token_id=connection.refresh_token_id,
         )
 
-    parts = relative.split("/")
-    folder = parts[1] if len(parts) > 2 else None
-    coordinator = _coordinator(hass)
+    if has_clip:
+        video = "downloaded"
+    elif "-V-" not in name or coordinator is None:
+        video = "none"
+    else:
+        video = coordinator.videos.state_of(_photo_id(name))
     connection.send_result(
         msg["id"],
         {
-            "camera": parts[0].replace("_", " "),
-            "category": pretty_category(folder) if folder else "Unsorted",
-            "captured": _captured(name),
-            "date": capture_date(name),
+            "camera": camera,
+            "camera_name": title,
+            "folder": folder,
+            "category": pretty_category(folder) if folder else "Not sorted yet",
+            "taken": taken.isoformat() if taken else None,
             "file": name,
-            "photo_url": sign(relative),
-            "video_url": sign(video_relative) if has_video else None,
-            "video": "downloaded" if has_video else _video_state(coordinator, relative, name),
+            "download_name": friendly_name(title, name, folder),
+            "photo_url": sign(relative) if has_photo else None,
+            "video_url": sign(clip) if has_clip else None,
+            "video": video,
+            "video_message": coordinator.videos.last_result if coordinator else None,
+            "labels": coordinator.review.labels if coordinator else [],
+            "can_edit": coordinator is not None and may_control(hass, connection.user),
+        },
+    )
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/request_video", **PHOTO_SCHEMA})
+@websocket_api.async_response
+async def ws_request_video(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Ask Reveal for the video behind a photo (queued: one at a time)."""
+    if not may_control(hass, connection.user):
+        connection.send_error(msg["id"], websocket_api.ERR_UNAUTHORIZED, "Not allowed")
+        return
+    coordinator = _coordinator(hass, msg["camera"])
+    if coordinator is None:
+        connection.send_error(
+            msg["id"], "not_running", "Trailwatch is not running right now. Try again in a minute."
+        )
+        return
+    relative = await _async_locate(hass, msg["camera"], msg["file"])
+    name = relative.rsplit("/", 1)[-1] if relative else ""
+    photo_id = _photo_id(name)
+    if relative is None or not photo_id or "-V-" not in name:
+        connection.send_error(msg["id"], "not_available", "This photo has no video to request")
+        return
+    folder = camera_of(relative)
+    camera_id = next(
+        (key for key, own in coordinator.folders.items() if own == folder),
+        photo_id.split("-", 1)[0],
+    )
+    coordinator.videos.async_request(
+        {"photo_id": photo_id, "camera_id": camera_id, "relative": relative, "labels": []},
+        by_hand=True,
+    )
+    # Nearly always Reveal answers at once, and then the page can say so.
+    await coordinator.videos.async_settle(5)
+    connection.send_result(
+        msg["id"],
+        {
+            "video": coordinator.videos.state_of(photo_id),
+            "message": coordinator.videos.last_result,
         },
     )
 
 
 @websocket_api.websocket_command(
     {
-        vol.Required("type"): f"{DOMAIN}/request_video",
-        vol.Required("camera"): str,
-        vol.Required("file"): str,
+        vol.Required("type"): f"{DOMAIN}/sort",
+        **PHOTO_SCHEMA,
+        # A label, "falsepositives" or "reference".
+        vol.Required("label"): vol.All(str, vol.Length(min=1, max=60)),
     }
 )
 @websocket_api.async_response
-async def ws_request_video(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
-    """Ask Reveal for the video behind a photo (queued: one at a time)."""
-    coordinator = _coordinator(hass)
-    relative = await _async_locate(hass, msg["camera"], msg["file"])
-    name = relative.rsplit("/", 1)[-1] if relative else ""
-    photo_id = _photo_id(name)
-    if coordinator is None or relative is None or not photo_id or "-V-" not in name:
-        connection.send_error(msg["id"], "not_available", "This photo has no video to request")
+async def ws_sort(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """File exactly the photo the user is looking at under a label."""
+
+    async def sort(coordinator: RevealCoordinator, relative: str) -> dict[str, Any]:
+        moved = await coordinator.review.async_sort(msg["label"], relative)
+        return {"category": pretty_category(folder_of(moved) or ""), "folder": folder_of(moved)}
+
+    await _async_review(hass, connection, msg, sort)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/review",
+        **PHOTO_SCHEMA,
+        vol.Required("action"): vol.In(["undo", "ask_ai"]),
+    }
+)
+@websocket_api.async_response
+async def ws_review(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Take back the last sorting, or ask the AI about a photo."""
+
+    async def act(coordinator: RevealCoordinator, relative: str) -> dict[str, Any]:
+        if msg["action"] == "ask_ai":
+            await coordinator.review.async_ask_ai(relative)
+            return {}
+        last = coordinator.review.last
+        if not last or last["file"] != msg["file"]:
+            raise ValueError("Something else was sorted in the meantime")
+        return {"relative": await coordinator.review.async_undo()}
+
+    await _async_review(hass, connection, msg, act)
+
+
+async def _async_review(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+    action: Any,
+) -> None:
+    """Run an action on a photo and turn problems into a message for the user."""
+    if not may_control(hass, connection.user):
+        connection.send_error(msg["id"], websocket_api.ERR_UNAUTHORIZED, "Not allowed")
         return
-    camera_id = photo_id.split("-", 1)[0]
-    await coordinator.videos.async_consider(
-        {"photo_id": photo_id, "camera_id": camera_id, "relative": relative, "labels": []}
-    )
-    connection.send_result(msg["id"], {"video": _video_state(coordinator, relative, name)})
-
-
-def _captured(name: str) -> str | None:
-    match = re.search(r"-(\d{2})(\d{2})(\d{4})(\d{2})(\d{2})(\d{2})-", name)
-    if not match:
-        return None
-    month, day, year, hour, minute, _ = match.groups()
-    return f"{year}-{month}-{day} {hour}:{minute}"
+    coordinator = _coordinator(hass, msg["camera"])
+    relative = await _async_locate(hass, msg["camera"], msg["file"])
+    if coordinator is None:
+        connection.send_error(
+            msg["id"], "not_running", "Trailwatch is not running right now. Try again in a minute."
+        )
+    elif relative is None:
+        await coordinator.review.async_refresh()
+        connection.send_error(msg["id"], "not_found", "This photo is no longer in the archive")
+    else:
+        try:
+            connection.send_result(msg["id"], await action(coordinator, relative))
+        except (ValueError, HomeAssistantError, OSError) as err:
+            connection.send_error(msg["id"], "failed", str(err) or type(err).__name__)
+        except Exception as err:  # AI provider errors: show them, don't crash.
+            connection.send_error(msg["id"], "failed", f"The AI request failed: {err}")
 
 
 @callback
 def async_register_websocket(hass: HomeAssistant) -> None:
-    websocket_api.async_register_command(hass, ws_photo)
-    websocket_api.async_register_command(hass, ws_request_video)
+    """Register the commands of the photo page and the review card."""
+    for command in (ws_photo, ws_request_video, ws_sort, ws_review):
+        websocket_api.async_register_command(hass, command)
 
 
-async def async_register_panel(hass: HomeAssistant, module_url: str) -> None:
-    """Register the page without a sidebar entry."""
-    from homeassistant.components import panel_custom
-
+async def async_register_panels(hass: HomeAssistant, url: str) -> None:
+    """Register the gallery in the sidebar, and the photo page without an entry."""
+    await panel_custom.async_register_panel(
+        hass,
+        frontend_url_path="trailwatch",
+        webcomponent_name="trailwatch-gallery",
+        module_url=f"{url}/gallery.js",
+        sidebar_title="Trail cameras",
+        sidebar_icon="mdi:paw",
+        require_admin=False,
+    )
     await panel_custom.async_register_panel(
         hass,
         frontend_url_path=PANEL_PATH,
         webcomponent_name="tactacam-photo-panel",
-        module_url=module_url,
+        module_url=f"{url}/photo-page.js",
         require_admin=False,
     )

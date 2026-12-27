@@ -1,8 +1,9 @@
+"""Browse the archive under Media → Tactacam Reveal."""
+
 from __future__ import annotations
 
 import mimetypes
 from pathlib import Path
-import re
 
 from homeassistant.components.media_player import BrowseError, MediaClass
 from homeassistant.components.media_source import (
@@ -14,32 +15,41 @@ from homeassistant.components.media_source import (
 )
 from homeassistant.core import HomeAssistant
 
-from .archive import NON_SIGHTING_FOLDERS, all_sightings, pretty_category
-from .const import DOMAIN, archive_location, locate_media
+from .archive import (
+    PHOTO,
+    all_sightings,
+    archive_location,
+    camera_of,
+    captured_text,
+    locate_media,
+    sort_key,
+)
+from .const import DOMAIN
+from .coordinator import coordinators
+from .labels import NON_SIGHTING_FOLDERS, pretty_category
 
 ALL_SIGHTINGS = "__all_sightings__"
 ALL_SIGHTINGS_LIMIT = 500
 
 
 def _newest_first_key(entry: Path) -> str:
-    """Sort by the Reveal capture time in the name (MMDDYYYYHHMMSS)."""
-    match = re.search(r"-(\d{2})(\d{2})(\d{4})(\d{6})-", entry.name)
-    if match:
-        month, day, year, clock = match.groups()
-        return f"{year}{month}{day}{clock}"
-    return entry.name
+    return sort_key(entry.name)
 
 
-async def async_get_media_source(hass: HomeAssistant) -> "RevealMediaSource":
+async def async_get_media_source(hass: HomeAssistant) -> RevealMediaSource:
+    """Set up the media source."""
     return RevealMediaSource(hass)
 
 
 class RevealMediaSource(MediaSource):
+    """The photos and clips by camera and by what is in them."""
+
     name = "Tactacam Reveal"
 
     def __init__(self, hass: HomeAssistant) -> None:
         super().__init__(DOMAIN)
         self.hass = hass
+        self._titles: dict[str, str] = {}
 
     def _path(self, identifier: str | None) -> Path:
         _, root = archive_location(self.hass)
@@ -53,9 +63,7 @@ class RevealMediaSource(MediaSource):
 
     async def async_resolve_media(self, item: MediaSourceItem) -> PlayMedia:
         source_id, root = archive_location(self.hass)
-        path = await self.hass.async_add_executor_job(
-            locate_media, root, item.identifier or ""
-        )
+        path = await self.hass.async_add_executor_job(locate_media, root, item.identifier or "")
         if path is None:
             raise Unresolvable("Reveal media file no longer exists")
         mime_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
@@ -68,6 +76,12 @@ class RevealMediaSource(MediaSource):
 
     async def async_browse_media(self, item: MediaSourceItem) -> BrowseMediaSource:
         identifier = item.identifier or ""
+        # Read here: the rest runs in a thread, next to the event loop.
+        self._titles = {
+            folder: coordinator.camera_title(folder)
+            for coordinator in coordinators(self.hass)
+            for folder in coordinator.folders.values()
+        }
         if identifier == ALL_SIGHTINGS:
             return await self.hass.async_add_executor_job(self._build_all_sightings)
         path = self._path(identifier)
@@ -78,7 +92,12 @@ class RevealMediaSource(MediaSource):
                 raise BrowseError("Reveal media folder does not exist")
         return await self.hass.async_add_executor_job(self._build_item, path, identifier)
 
-    def _file_item(self, path: Path, identifier: str, title: str | None = None):
+    def _camera_title(self, folder: str) -> str:
+        return self._titles.get(folder) or folder.replace("_", " ")
+
+    def _file_item(
+        self, path: Path, identifier: str, title: str | None = None
+    ) -> BrowseMediaSource | None:
         mime_type = mimetypes.guess_type(path.name)[0]
         if not mime_type or not mime_type.startswith(("image/", "video/")):
             return None
@@ -88,7 +107,7 @@ class RevealMediaSource(MediaSource):
             identifier=identifier,
             media_class=media_class,
             media_content_type=mime_type,
-            title=title or path.name,
+            title=title or captured_text(path.name) or path.name,
             can_play=True,
             can_expand=False,
             thumbnail=(
@@ -98,7 +117,12 @@ class RevealMediaSource(MediaSource):
             ),
         )
 
-    def _folder_item(self, identifier: str, title: str, thumbnail: str | None = None):
+    def _folder_item(
+        self, identifier: str, title: str, newest: str | None = None
+    ) -> BrowseMediaSource:
+        thumbnail = None
+        if newest:
+            thumbnail = f"/media/{archive_location(self.hass)[0]}/{DOMAIN}/{newest}"
         return BrowseMediaSource(
             domain=DOMAIN,
             identifier=identifier,
@@ -115,10 +139,10 @@ class RevealMediaSource(MediaSource):
         children = []
         for relative in all_sightings(root, ALL_SIGHTINGS_LIMIT):
             camera, folder, name = relative.split("/", 2)
-            child = self._file_item(
-                Path(name), relative,
-                f"{camera.replace('_', ' ')} · {pretty_category(folder)} · {name[:16].replace('_', ' ')}",
-            )
+            title = f"{self._camera_title(camera)} · {pretty_category(folder)}"
+            if taken := captured_text(name):
+                title += f" · {taken}"
+            child = self._file_item(Path(name), relative, title)
             if child:
                 children.append(child)
         return BrowseMediaSource(
@@ -141,22 +165,25 @@ class RevealMediaSource(MediaSource):
         if depth == 0:
             # Root: all sightings across cameras, then one folder per camera.
             children.append(self._folder_item(ALL_SIGHTINGS, "All sightings"))
-            for entry in sorted(
-                (e for e in path.iterdir() if e.is_dir() and not e.name.startswith((".", "@"))),
-                key=lambda e: e.name,
-            ):
-                children.append(self._folder_item(entry.name, entry.name.replace("_", " ")))
+            cameras = [e.name for e in path.iterdir() if e.is_dir() and e.name[0] not in ".@"]
+            children += [
+                self._folder_item(name, self._camera_title(name)) for name in sorted(cameras)
+            ]
         elif depth == 1:
             # Camera: sighting folders first, then review/empty/reference, then
             # photos not sorted yet. Folder titles carry their photo counts.
-            folders = [e for e in path.iterdir() if e.is_dir() and not e.name.startswith((".", "@"))]
+            folders = [
+                e for e in path.iterdir() if e.is_dir() and not e.name.startswith((".", "@"))
+            ]
             folders.sort(key=lambda e: (e.name in NON_SIGHTING_FOLDERS, e.name))
             for entry in folders:
-                count = sum(1 for _ in entry.rglob("*_photo.jpg"))
+                photos = [p for p in entry.iterdir() if p.name.endswith(PHOTO)]
+                newest = max(photos, key=_newest_first_key, default=None)
                 children.append(
                     self._folder_item(
                         f"{identifier}/{entry.name}",
-                        f"{pretty_category(entry.name)} ({count})",
+                        f"{pretty_category(entry.name)} ({len(photos)})",
+                        f"{identifier}/{entry.name}/{newest.name}" if newest else None,
                     )
                 )
             files = sorted(
@@ -164,9 +191,7 @@ class RevealMediaSource(MediaSource):
                 key=_newest_first_key,
                 reverse=True,
             )
-            children += [
-                c for e in files if (c := self._file_item(e, f"{identifier}/{e.name}"))
-            ]
+            children += [c for e in files if (c := self._file_item(e, f"{identifier}/{e.name}"))]
         elif depth == 2 and path.is_dir():
             files = sorted(
                 (e for e in path.rglob("*") if e.is_file() and not e.name.startswith(".")),
@@ -180,7 +205,7 @@ class RevealMediaSource(MediaSource):
             ]
         title = "Tactacam Reveal"
         if depth == 1:
-            title = path.name.replace("_", " ")
+            title = self._camera_title(camera_of(identifier))
         elif depth == 2:
             title = pretty_category(path.name)
         return BrowseMediaSource(
