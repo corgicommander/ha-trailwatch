@@ -9,6 +9,7 @@ from custom_components.tactacam_reveal.labels import (
     category_folder,
     common_name,
     folder_name,
+    is_bird,
     is_unsure,
     labels_of,
     parse_aliases,
@@ -65,6 +66,8 @@ def test_aliases() -> None:
     assert split_labels("possums", aliases) == ["opossum"]
     assert split_labels("Eastern Cottontail", aliases) == ["rabbit"]
     assert split_labels("puma", aliases) == ["mountain_lion"]
+    aliases = parse_aliases("woodchuck=groundhog")
+    assert split_labels("woodchucks, groundhog", aliases) == ["groundhog"]
 
 
 @pytest.mark.parametrize(
@@ -80,6 +83,22 @@ def test_aliases() -> None:
 def test_common_name(name: str, short: str) -> None:
     """A prairie dog is not a dog."""
     assert common_name(name) == short
+
+
+@pytest.mark.parametrize(
+    ("label", "bird"),
+    [
+        ("blue_jay", True),
+        ("hawk", True),
+        ("bluebird", True),
+        ("bird", False),  # The group itself.
+        ("turkey", False),  # Wanted even by those who want no birds.
+        ("deer", False),
+    ],
+)
+def test_is_bird(label: str, bird: bool) -> None:
+    """The AI only gives a name, not what kind of animal that is."""
+    assert is_bird(label) is bird
 
 
 def test_simplify() -> None:

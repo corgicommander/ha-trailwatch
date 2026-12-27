@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from datetime import datetime, timedelta
+import hashlib
 import logging
 from typing import Any
 
@@ -25,7 +26,14 @@ from .const import (
     DOMAIN,
     FRESH_HOURS,
 )
-from .labels import common_name, parse_aliases, pretty_category, split_labels
+from .labels import (
+    common_name,
+    parse_aliases,
+    pretty_category,
+    simplify,
+    singular,
+    split_labels,
+)
 from .photo_page import photo_page_path
 
 _LOGGER = logging.getLogger(__name__)
@@ -55,7 +63,9 @@ class LabelList:
     """A list of animals a user typed, such as "People, gray squirrels, bird"."""
 
     def __init__(self, text: str | None, aliases: dict[str, str]) -> None:
-        self.labels = set(split_labels(text, aliases))
+        labels = split_labels(text, aliases)
+        # Labels are short, so "wild turkeys" has to match "turkey" as well.
+        self.labels = {*labels, *map(simplify, labels), *map(singular, labels)}
 
     def __bool__(self) -> bool:
         return bool(self.labels)
@@ -142,27 +152,27 @@ class AlertPolicy:
         # Tapping opens the photo page (save, share, request video, close).
         # Plain query parameters: media-browser deep links do not survive the
         # iOS app's URL handling.
-        page = photo_page_path(data.get("relative") or "")
+        relative = data.get("relative") or ""
         message = data.get("reason") or data.get("subject") or "New sighting"
         if taken and (age := age_of(taken)) > MENTION_TIME_AFTER:
             style = "%H:%M" if age < timedelta(hours=12) else "%a %H:%M"
             message = f"Taken {taken.strftime(style)}. {message}"
-        await self._async_push(
-            {
-                "title": f"{data.get('camera_name') or 'Trail camera'}: "
-                f"{pretty_category(data.get('category') or '')}",
-                "message": message,
-                "data": {
-                    "image": data.get("image_url"),
-                    "url": page,
-                    "clickAction": page,
-                    "group": "tactacam_reveal",
-                },
-            }
-        )
+        camera = data.get("camera_name") or "Trail camera"
+        title = f"{camera}: {pretty_category(data.get('category') or '')}"
+        await self._async_push(title, message, relative, image=data.get("image_url"))
 
-    async def _async_push(self, payload: dict[str, Any]) -> None:
+    async def async_video_ready(self, camera: str, relative: str) -> None:
+        """Tell that a video somebody asked for has arrived."""
+        await self._async_push(camera, "The video you asked for is here.", relative)
+
+    async def _async_push(self, title: str, message: str, relative: str, **data: Any) -> None:
         """Send to every phone; one that fails must not stop the others."""
+        page = photo_page_path(relative)
+        # The same for a photo and its video, so that the later message replaces the
+        # first. Apple allows 64 characters.
+        tag = hashlib.sha256(page.encode()).hexdigest()[:32]
+        data |= {"url": page, "clickAction": page, "group": DOMAIN, "tag": tag}
+        payload = {"title": title, "message": message, "data": data}
         self.async_check_phones()
         for device_id in self.devices:
             if not (service := self._notify_service(device_id)):

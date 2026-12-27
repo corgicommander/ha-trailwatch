@@ -46,6 +46,7 @@ export function pretty(label) {
 }
 
 export function messageOf(err) {
+  if (err === 3) return "There is no connection to Home Assistant right now."; // ERR_CONNECTION_LOST
   return err?.message || err?.error?.message || "Something went wrong. Try again.";
 }
 
@@ -115,7 +116,10 @@ export function whenText(hass, iso) {
 
 /** Buttons for every label, and a field for one that is not there yet. */
 export class LabelPicker {
-  /** `choose(label, done)` files the photo; `done()` empties the field. */
+  /**
+   * `choose(label, photo)` files the photo. When the label was typed, `photo` is
+   * what `this.photo` was at the first letter: another one can be shown by now.
+   */
   constructor(root, choose) {
     this._choose = choose;
     root.innerHTML = `<div class="chips"></div><div class="new">
@@ -123,17 +127,26 @@ export class LabelPicker {
         maxlength="60" autocapitalize="none" autocomplete="off" autocorrect="off"
         spellcheck="false" enterkeyhint="done"><button>Save</button></div>`;
     this._chips = root.querySelector(".chips");
-    const input = root.querySelector("input");
+    const input = (this._input = root.querySelector("input"));
     const submit = () => {
       const label = input.value.trim();
-      if (label) choose(label, () => (input.value = ""));
+      if (label) choose(label, this._typedFor);
     };
+    input.addEventListener("input", () => {
+      this._typedFor = input.value ? this._typedFor || this.photo : null;
+    });
     // Keys typed here are not shortcuts, neither ours nor Home Assistant's.
     input.addEventListener("keydown", (ev) => {
       ev.stopPropagation();
       if (ev.key === "Enter") submit();
     });
     root.querySelector(".new button").addEventListener("click", submit);
+  }
+
+  /** Forget what was typed: the photo is sorted, or was left. */
+  clear() {
+    this._input.value = "";
+    this._typedFor = null;
   }
 
   /**
@@ -146,6 +159,8 @@ export class LabelPicker {
     this._key = key;
     const active = new Set(current ? [current, ...current.split("-")] : []);
     const words = ` ${guess.toLowerCase().replace(/[^\p{L}]+/gu, " ")} `;
+    const root = this._chips.getRootNode();
+    const focused = this._chips.contains(root.activeElement);
     const chip = (label, text) => {
       const suggested = words.includes(` ${text.toLowerCase()} `);
       const kind = active.has(label) ? " active" : suggested ? " suggested" : "";
@@ -157,6 +172,9 @@ export class LabelPicker {
     this._chips.querySelectorAll("button").forEach((button) => {
       button.addEventListener("click", () => this._choose(button.dataset.label));
     });
+    // The pressed button has just been replaced. Keys go on working, but the space bar
+    // must not press the same label for the next photo.
+    if (focused) root.host.focus({ preventScroll: true });
   }
 }
 
@@ -175,36 +193,51 @@ export function download(url, name) {
   const link = document.createElement("a");
   link.href = url;
   link.download = name;
+  // As in Home Assistant's own downloads; an error then does not replace this page.
+  if (!url.startsWith("blob:")) link.target = "_blank";
   document.body.appendChild(link);
   link.click();
   link.remove();
 }
 
+/** Whether this is a phone whose browser has a share sheet for files. */
+export function canShareFiles() {
+  const files = [new File(["x"], "x.jpg", { type: "image/jpeg" })];
+  return matchMedia("(pointer: coarse)").matches && Boolean(navigator.canShare?.({ files }));
+}
+
 /**
- * Share or save files. The share sheet of phones offers both, including
- * "Save Image". The Home Assistant app's web view has no Web Share API; there a
- * download opens the phone's own share/save sheet, and elsewhere it saves.
+ * Open the share sheet, which can also save to the phone. Returns false if the
+ * browser refuses, which it does when the last tap was more than seconds ago.
  */
-export async function shareOrSave(files, title) {
-  if (navigator.canShare?.({ files }) && matchMedia("(pointer: coarse)").matches) {
-    try {
-      await navigator.share({ files, title });
-      return;
-    } catch (err) {
-      if (err.name === "AbortError") return;
-      // The tap was too long ago for the share sheet: save instead.
-    }
+export async function share(files, title) {
+  try {
+    await navigator.share({ files, title });
+  } catch (err) {
+    return err.name === "AbortError"; // Closed by the user.
   }
-  for (const file of files) {
-    const url = URL.createObjectURL(file);
-    download(url, file.name);
-    setTimeout(() => URL.revokeObjectURL(url), 60000);
-  }
+  return true;
+}
+
+/**
+ * Share or save one file. The Home Assistant app's web view has no Web Share
+ * API; there a download opens the phone's own sheet, and elsewhere it saves.
+ */
+export async function shareOrSave(file, title) {
+  if (canShareFiles() && (await share([file], title))) return;
+  const url = URL.createObjectURL(file);
+  download(url, file.name);
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
 // ------------------------------------------------------------------- styles
 
 export const BASE_STYLE = `
+  /* What a phone's notch, rounded corners and home bar take away. */
+  :host { --tw-top: var(--safe-area-inset-top, env(safe-area-inset-top, 0px));
+    --tw-bottom: var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px));
+    --tw-left: var(--safe-area-inset-left, env(safe-area-inset-left, 0px));
+    --tw-right: var(--safe-area-inset-right, env(safe-area-inset-right, 0px)); }
   [hidden] { display: none !important; }
   svg { width: 24px; height: 24px; fill: currentColor; flex: none; display: block; }
   button, select, input { font: inherit; color: inherit; }

@@ -35,7 +35,10 @@ def policy(hass, **options) -> AlertPolicy:
         ("", "people, mountain lion", ["human"], True),
         ("", "people, mountain lion", ["mountain_lion"], True),
         ("", "people, mountain lion", ["deer"], False),
-        ("", "Gray squirrels", ["squirrel"], False),
+        ("", "Gray squirrels", ["squirrel"], True),
+        ("", "wild turkey, white-tailed deer", ["turkey"], True),
+        ("", "hogs", ["boar"], True),
+        ("", "bobwhites", ["bobwhite"], True),
         ("", "squirrel", ["gray_squirrel"], True),
         ("bird", "", ["robin"], False),
         ("", "bird", ["robin"], True),
@@ -117,6 +120,7 @@ async def test_message(hass, phones) -> None:
     assert first["message"] == "Local model: deer."
     assert first["data"]["url"] == "/tactacam-photo?camera=Back_Field&file=x_photo.jpg"
     assert first["data"]["image"] == "https://ha.example/media/x.jpg"
+    assert len(first["data"]["tag"]) <= 64
     assert second["message"] == f"Taken {taken:%H:%M}. Local model: deer."
 
 

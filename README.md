@@ -20,8 +20,9 @@ AI subscription are needed.
 ## Features
 
 - **Trail cameras page** in the sidebar: all photos and videos by day, with filters for
-  the animal, videos, the camera and the date. Open one to zoom, play its video, correct
-  its label, or save it. Select many, or a whole day, and download them together.
+  the animal, videos, the camera and the days. Open one to zoom, play its video, correct
+  its label, or save it. Select many, a whole day or everything of a period, and download
+  them together.
 - **Built-in wildlife model**: decides most photos for free and at home. An optional
   AI Task entity (for example Claude or OpenAI) gets the ones it is not sure about, and
   an optional stronger one gives a second opinion.
@@ -42,9 +43,9 @@ AI subscription are needed.
 - Home Assistant **2026.9** or newer.
 - A Tactacam Reveal account with at least one camera.
 - For the built-in model: a 64-bit computer with **free memory** while it looks at
-  photos, about 1 GB on ARM (Raspberry Pi, Apple Silicon) and 2 GB on Intel or AMD. With
-  less it works more slowly, down to 0.8 and 1.5 GB. Set-up needs 1.1 GB of disk space,
-  of which it keeps 0.4 GB.
+  photos: about 1.4 GB on Apple Silicon and Raspberry Pi 5, and 2.6 GB on Intel, AMD and
+  older ARM processors such as the Raspberry Pi 4. With less it works more slowly, down
+  to 0.8 and 1.5 GB. Set-up needs 1.4 GB of disk space, of which it keeps 0.4 GB.
 - For phone alerts: the Home Assistant Companion app.
 
 ## Installation
@@ -78,13 +79,17 @@ different.
 
 Open **Trail cameras** in the sidebar.
 
-- **Filters** at the top: the animal (or photos that need review, empty ones, or
-  everything), only those with videos, the camera, and a day to start from.
+- **Filters** at the top: the animal (or photos that need review, empty ones, reference
+  photos, or everything), only those with videos, the camera, and the days (today, the
+  last 7 or 30 days, or from one date to another).
 - **Open a photo** to see it large. Tap it to zoom in, swipe or use the arrow keys for
   the next one, and use **Save photo**, **Save video** or **Get video** below it.
 - **Download several**: tap **Select** (or hold a photo), then tap photos, **Select day**
-  or **All**, and then **Download**. On a phone, up to 30 files go straight to the share
-  sheet; more arrive as one zip file with readable names.
+  or **All**, and then **Download**. For a week or a month, choose the days first and then
+  **All**. Several files arrive as one zip file with readable
+  names. In the browser of a phone, such as Safari, up to 30 files (150 MB) go to the
+  share sheet instead, where **Save Images** puts them in your photo library. The Home
+  Assistant app has no share sheet for several files, so there it is always a zip file.
 
 The files themselves are in Home Assistant's media folder, under
 `tactacam_reveal/<camera>/<category>/`. You can also browse them under **Media → Tactacam
@@ -122,8 +127,9 @@ A photo takes about 3 seconds on a four-core Intel or AMD computer.
 They run in a helper process that starts when there is a photo, gives way to everything
 else on the computer, and ends two minutes after the last one, so it uses no memory the
 rest of the time. The **Built-in model** sensor shows its state. The files are in Home
-Assistant's cache folder and not part of backups; if they are missing, they are fetched
-again.
+Assistant's cache folder and not part of backups; if they are missing or damaged, they
+are fetched again. They are deleted in the night after you choose another classifier, and
+together with the integration.
 
 ### Helping the AI with a tricky scene
 
@@ -137,7 +143,7 @@ Open the integration and choose **Configure**:
 
 | Page | What it controls |
 |---|---|
-| **Downloads & storage** | How often to look for new photos, whether to download photos and videos, automatic video requests (a second page asks for which animals; blank means all), and after how many days empty photos are deleted. |
+| **Downloads & storage** | How often to look for new photos, whether to download photos and videos, automatic video requests (a second page asks for which animals; blank means all that Reveal keeps up with), and after how many days empty photos are deleted. |
 | **Classification** | Who looks at the photos, country and state, the confidence needed, the AI Task entities and instructions for them, and other names for animals (for example `woodchuck=groundhog`). |
 | **Phone notifications** | Which phones get alerts, the pause between alerts for the same animal, and lists of animals to never or only notify for. `bird` means all birds except turkeys. |
 | **Per-camera settings** | Turn sorting or alerts off for a camera, and lists and scene notes of its own. |
@@ -154,8 +160,8 @@ type: custom:tactacam-review-card
 ```
 
 It shows the next photo nobody was sure about and what the classifier made of it. Tap a
-label to sort it; **Undo** takes that back. On a computer, the arrow keys go back and
-forth and `E` means empty.
+label to sort it; **Undo** takes that back. On a computer, click the card once; then the
+arrow keys go back and forth and `E` means empty.
 
 ## Videos
 
@@ -163,17 +169,20 @@ Reveal cameras record a short video but upload only a photo (its file name conta
 `-V-`). The video is uploaded when it is requested: in the Reveal app, with **Get video**
 in Trailwatch, or automatically. Reveal handles **one request at a time**, so Trailwatch
 keeps a queue and sends the next one when the video has arrived, or after an hour. What
-you ask for yourself goes first. Uploading videos uses camera battery.
+you ask for yourself goes first. Of the automatic requests the newest 20 wait, for up to
+6 hours, so on a busy day not every video arrives. Uploading videos uses camera battery.
 
 ## Good to know
 
 - **Late photos**: photos taken more than a day ago are sorted, but cause no alert. If a
   camera never causes alerts, check its clock in the Reveal app.
 - **When something is down**: photos that nobody could look at wait and are tried again
-  for about a day. Then they go to **Needs review**.
+  for about 17 hours. Then they go to **Needs review**, and **Sort now** tries them again.
 - **Older photos**: how far back Reveal's private API goes is not documented. If it
   gives none beyond the newest 100 per camera, only those can be archived.
-- **Sorted by hand stays**: a label you chose is never changed by the classifier.
+- **Sorted by hand stays**: a label you chose is never changed by the classifier. Version
+  1.0 did not record who sorted a photo. Its labels are not replaced either, but a video
+  that arrives now can add an animal to them.
 - **Alerts on iPhone**: long-press an alert to see the photo. If it never appears, set
   iOS Settings → Notifications → Home Assistant → Show Previews to Always, and turn off
   Low Data Mode and Low Power Mode.
@@ -183,21 +192,24 @@ you ask for yourself goes first. Uploading videos uses camera battery.
 | Action | Purpose |
 |---|---|
 | `tactacam_reveal.classify_media` | Classify one archived photo, and sort it if you like. |
-| `tactacam_reveal.classify_archive` | Classify photos that are not sorted yet, optionally by camera and date. With `include_sorted`, also those sorted before, except by hand. |
+| `tactacam_reveal.classify_archive` | Classify photos that are not sorted yet, optionally by camera and date. With `include_sorted`, also those sorted before, except by hand; with `include_by_hand`, all of them. |
 | `tactacam_reveal.sort_media`, `relabel` | Move a photo and its video to another label. |
 | `tactacam_reveal.set_reference` | Use a photo as the camera's empty scene. |
 
 | Event | When |
 |---|---|
 | `tactacam_reveal_new_media` | A photo or video was archived. |
-| `tactacam_reveal_media_classified` | It was looked at. The event has the `category`, `labels`, `subject`, `reason`, `source` (`local` or `ai`), the time it was `taken`, whether an alert was sent (`notify`, and `suppressed` with the reason if not), and an `image_url` that works without signing in. |
+| `tactacam_reveal_media_classified` | A new photo or video was looked at (not those of a `classify_archive` run). The event has the `category`, `labels`, `subject`, `reason`, `source` (`local`, `ai`, or `none` if nobody could decide), the time it was `taken`, whether it is worth an alert (`notify`, and `suppressed` with the reason if not), and an `image_url` that works for 7 days without signing in. |
 
 ## Privacy
 
 Your Reveal email and password are stored in Home Assistant, as with every integration.
 Photos stay in your media folder. Only if you choose an AI Task entity are photos sent
 to its provider: those the local model is not sure about, or all without one. The
-diagnostics download leaves out your account, camera names, notes and phones.
+diagnostics download leaves out your account, camera names, notes and phones. Home
+Assistant keeps the events above in its history, including the `image_url`; to avoid that,
+exclude them in the settings of its
+[recorder](https://www.home-assistant.io/integrations/recorder/#exclude).
 
 ## Tested with
 

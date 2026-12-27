@@ -14,14 +14,20 @@ from homeassistant.helpers.storage import Store
 from .archive import (
     ReviewList,
     archive_location,
+    camera_names,
     camera_of,
+    capture_time,
+    folder_of,
     list_review,
     locate_relative,
     move_to_category,
+    newest_label,
+    photo_of,
 )
 from .const import DOMAIN
 from .labels import (
     COMMON_LABELS,
+    FALSE_POSITIVES,
     LEGACY_FOLDERS,
     REFERENCE,
     UNCERTAIN,
@@ -54,6 +60,8 @@ class ReviewQueue:
         )
         self.notes: dict[str, dict[str, Any]] = {}
         self._by_hand: dict[str, None] = {}
+        # Nobody kept track of who sorted the photos up to this time.
+        self._unknown_until = ""
         self.items: list[str] = []
         self.labels: list[str] = list(COMMON_LABELS)
         self.videos: set[str] = set()
@@ -61,7 +69,8 @@ class ReviewQueue:
         self.index = 0
         # The photo the AI is looking at.
         self.asking: str | None = None
-        # The last photo that was sorted here: {"file", "from", "to", "by", "note"}.
+        # The last photo that was sorted here: {"file", "from", "to", "by", "note",
+        # "by_hand"}, the last one being whether a person had sorted it before.
         self.last: dict[str, Any] | None = None
         self._refresh_lock = asyncio.Lock()
         self._listeners: list[Callable[[], None]] = []
@@ -71,13 +80,24 @@ class ReviewQueue:
         stored = await self._store.async_load() or {}
         self.notes = stored.get("notes", {})
         self._by_hand = dict.fromkeys(stored.get("by_hand", []))
+        if "by_hand" in stored:
+            self._unknown_until = stored.get("unknown_until", "")
+            return
+        # Sorted by a release before 1.1, or before the integration was added again.
+        _, root = archive_location(self.hass)
+        self._unknown_until = await self.hass.async_add_executor_job(newest_label, root)
+        await self.async_save()
 
     async def async_save(self) -> None:
         """Write now."""
         await self._store.async_save(self._data())
 
     def _data(self) -> dict[str, Any]:
-        return {"notes": self.notes, "by_hand": list(self._by_hand)[-BY_HAND_LIMIT:]}
+        return {
+            "notes": self.notes,
+            "by_hand": list(self._by_hand)[-BY_HAND_LIMIT:],
+            "unknown_until": self._unknown_until,
+        }
 
     async def async_remove(self) -> None:
         """Delete the stored notes."""
@@ -98,9 +118,9 @@ class ReviewQueue:
         """Read again which photos wait, staying at the current one."""
         async with self._refresh_lock:
             _, root = archive_location(self.hass)
-            found: ReviewList = await self.hass.async_add_executor_job(
-                list_review, root, self.coordinator.foreign_folders()
-            )
+            folders = await self.hass.async_add_executor_job(camera_names, root)
+            own = {folder for folder in folders if self.coordinator.is_own(folder)}
+            found: ReviewList = await self.hass.async_add_executor_job(list_review, root, own)
             current = self.current  # Read now: it may have changed while listing.
             self.items, self.videos = found.photos, found.videos
             self.labels, self.camera_folders = found.labels, found.cameras
@@ -128,7 +148,27 @@ class ReviewQueue:
 
     def sorted_by_hand(self, relative: str) -> bool:
         """Whether a person decided where this photo belongs."""
-        return _name(relative) in self._by_hand
+        return photo_of(_name(relative)) in self._by_hand
+
+    def perhaps_by_hand(self, relative: str) -> bool:
+        """Whether that is so or cannot be told. Such labels are not replaced without
+        being asked for, but a clip can still add an animal."""
+        if self.sorted_by_hand(relative):
+            return True
+        taken = capture_time(_name(relative))
+        return bool(
+            taken
+            and taken.isoformat() <= self._unknown_until
+            and folder_of(relative) not in (None, UNCERTAIN, *LEGACY_FOLDERS)
+        )
+
+    @callback
+    def async_paired(self, frame: str, photo: str) -> None:
+        """A clip got its photo: what a person decided about its frame stays."""
+        if self._by_hand.pop(frame, False) is None:
+            self._by_hand[photo] = None
+        self.notes.pop(frame, None)
+        self._store.async_delay_save(self._data, 10)
 
     @callback
     def async_record(self, relative: str, result: dict[str, Any]) -> None:
@@ -176,6 +216,7 @@ class ReviewQueue:
             await self.async_refresh()  # So that the card does not stay on it.
             raise ValueError("This photo is no longer in the archive") from None
         name = _name(moved)
+        by_hand = self._by_hand.pop(photo_of(name), False) is None
         old = source.split("/")[1] if source.count("/") > 1 else None
         self.last = {
             "file": name,
@@ -185,10 +226,10 @@ class ReviewQueue:
             "title": pretty_category(folder),
             "note": self.notes.pop(name, None),
             "path": moved,
+            "by_hand": by_hand,
         }
         if by == "hand":
-            self._by_hand.pop(name, None)
-            self._by_hand[name] = None
+            self._by_hand[photo_of(name)] = None
         self._store.async_delay_save(self._data, 10)
         await self.async_refresh()
         return moved
@@ -208,7 +249,9 @@ class ReviewQueue:
             raise ValueError("This photo was moved again in the meantime") from None
         finally:
             self.last = None
-        self._by_hand.pop(last["file"], None)
+        self._by_hand.pop(photo_of(last["file"]), None)
+        if last["by_hand"]:  # So was the label that it has again.
+            self._by_hand[photo_of(last["file"])] = None
         if last["note"]:
             self.notes[last["file"]] = last["note"]
         self._store.async_delay_save(self._data, 10)
@@ -231,8 +274,11 @@ class ReviewQueue:
             self._changed()
         if relative not in self.items:
             return  # Somebody decided before the AI did.
+        half = result.category == FALSE_POSITIVES and relative in self.videos
+        if half:  # It only got the photo. The animal can still be in the video.
+            result.reason = f"{result.reason} The AI has not seen the video.".strip()
         self.async_record(relative, result.as_dict())
-        if result.category == UNCERTAIN or result.confidence != "high":
+        if half or result.category == UNCERTAIN or result.confidence != "high":
             self._changed()
             return
         await self._async_move(relative, result.category, by="ai")

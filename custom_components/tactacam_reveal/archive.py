@@ -9,12 +9,14 @@ next to it. Functions that touch files run in the executor.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from datetime import datetime, timedelta
 import filecmp
+from functools import wraps
 import io
 from pathlib import Path
 import re
+import threading
 from typing import NamedTuple
 
 from homeassistant.core import HomeAssistant
@@ -28,14 +30,32 @@ from .labels import (
     NON_SIGHTING_FOLDERS,
     REFERENCE,
     UNCERTAIN,
+    category_folder,
     labels_of,
     pretty_category,
 )
 
 PHOTO = "_photo.jpg"
 VIDEO = "_video.mp4"
+# A clip that Reveal lists this long after a photo with its number may be from
+# another card: the numbers start again with a new one.
+SAME_CLIP = timedelta(days=30)
 # Stills taken from clips for the AI to look at; deleted right after.
 FRAMES_FOLDER = ".frames"
+
+_moving = threading.RLock()
+
+
+def exclusive[**P, R](function: Callable[P, R]) -> Callable[P, R]:
+    """For functions that look for a file and then move it: one at a time."""
+
+    @wraps(function)
+    def run(*args: P.args, **kwargs: P.kwargs) -> R:
+        with _moving:
+            return function(*args, **kwargs)
+
+    return run
+
 
 # ------------------------------------------------------------------- places
 
@@ -201,6 +221,7 @@ def locate_relative(root: Path, relative: str) -> str | None:
     return found.relative_to(root.resolve()).as_posix() if found else None
 
 
+@exclusive
 def move_to_category(root: Path, relative: str, folder: str, *, follow: bool = True) -> str:
     """Move a photo and its clip into <camera>/<folder>/; return the new path.
 
@@ -215,8 +236,10 @@ def move_to_category(root: Path, relative: str, folder: str, *, follow: bool = T
     target_dir = camera_dir / folder
     target_dir.mkdir(parents=True, exist_ok=True)
     old_dir = source.parent
-    for sibling in {source, source.with_name(video_of(source.name))}:
-        if sibling.is_file() and sibling.parent != target_dir:
+    # A clip without a Reveal photo is named itself, and its frame has to come along.
+    for name in (photo_of(source.name), video_of(source.name)):
+        sibling = source.with_name(name)
+        if sibling.is_file() and old_dir != target_dir:
             sibling.replace(target_dir / sibling.name)
     # Drop category folders that the move left empty.
     if old_dir not in (camera_dir, target_dir) and not any(old_dir.iterdir()):
@@ -243,6 +266,20 @@ def camera_folders(root: Path) -> Iterator[Path]:
                 yield path
 
 
+def _content(folder: Path) -> list[Path]:
+    """What is in a folder, unless somebody has just deleted it."""
+    try:
+        return list(folder.iterdir())
+    except FileNotFoundError:
+        return []
+
+
+def camera_names(root: Path) -> list[str]:
+    """The names of those folders."""
+    return [path.name for path in camera_folders(root)]
+
+
+@exclusive
 def find_photos(
     root: Path,
     cameras: Iterable[str] | None,
@@ -276,11 +313,15 @@ def camera_reference(root: Path, camera_folder: str) -> tuple[list[str], str]:
     if not ref_dir.is_dir():
         return [], ""
     photos = [p for p in ref_dir.iterdir() if p.suffix.lower() in (".jpg", ".jpeg", ".png")]
-    # Scenes change with the seasons: the last ones added count.
-    photos.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    # Scenes change with the seasons: the newest ones count.
+    photos.sort(key=_taken_or_written, reverse=True)
     notes_file = ref_dir / "scene.txt"
     notes = notes_file.read_text(encoding="utf-8").strip() if notes_file.is_file() else ""
     return [p.relative_to(base).as_posix() for p in photos[:2]], notes
+
+
+def _taken_or_written(path: Path) -> datetime:
+    return capture_time(path.name) or datetime.fromtimestamp(path.stat().st_mtime)
 
 
 class ReviewList(NamedTuple):
@@ -292,17 +333,18 @@ class ReviewList(NamedTuple):
     cameras: list[str]
 
 
-def list_review(root: Path, skip: set[str]) -> ReviewList:
-    """Look through all camera folders except those in `skip`."""
+@exclusive
+def list_review(root: Path, own: set[str]) -> ReviewList:
+    """Look through the camera folders in `own`."""
     base = root.resolve()
     photos: list[str] = []
     videos: set[str] = set()
     labels = set(COMMON_LABELS)
-    cameras = [camera_dir for camera_dir in camera_folders(root) if camera_dir.name not in skip]
+    cameras = [camera_dir for camera_dir in camera_folders(root) if camera_dir.name in own]
     for camera_dir in cameras:
-        for folder in camera_dir.iterdir():
+        for folder in _content(camera_dir):
             if folder.name == UNCERTAIN and folder.is_dir():
-                for path in folder.iterdir():
+                for path in _content(folder):
                     relative = path.relative_to(base).as_posix()
                     if path.name.endswith(PHOTO):
                         photos.append(relative)
@@ -313,7 +355,7 @@ def list_review(root: Path, skip: set[str]) -> ReviewList:
                 and not folder.name.startswith((".", "@"))
                 and folder.is_dir()
             ):
-                labels.update(folder.name.split("-"))
+                labels |= labels_of(folder.name)
     photos.sort(key=lambda relative: sort_key(relative.rsplit("/", 1)[-1]), reverse=True)
     return ReviewList(photos, videos, sorted(labels), sorted(c.name for c in cameras))
 
@@ -331,20 +373,23 @@ def all_sightings(root: Path, limit: int) -> list[str]:
     return [relative for _, relative in found[:limit]]
 
 
-def delete_old_false_positives(root: Path, days: int, today: str, skip: set[str]) -> int:
-    """Delete empty photos (and clips) captured more than `days` ago, except
-    those of the cameras in `skip`.
+@exclusive
+def delete_old_false_positives(
+    root: Path, days: int, today: str, own: set[str], keep: set[str]
+) -> int:
+    """Delete empty photos (and clips) captured more than `days` ago from the camera
+    folders in `own`, except those with a name in `keep`.
 
     `today` is YYYY-MM-DD. Returns how many photos went.
     """
     cutoff = (datetime.fromisoformat(today) - timedelta(days=days)).date().isoformat()
     removed = 0
     for camera_dir in camera_folders(root):
-        if camera_dir.name in skip:
+        if camera_dir.name not in own:
             continue
         for photo in camera_dir.glob(f"{FALSE_POSITIVES}/*{PHOTO}"):
             captured = capture_date(photo.name)
-            if captured is not None and captured < cutoff:
+            if captured is not None and captured < cutoff and photo.name not in keep:
                 photo.unlink(missing_ok=True)
                 photo.with_name(video_of(photo.name)).unlink(missing_ok=True)
                 removed += 1
@@ -382,7 +427,7 @@ class Item(NamedTuple):
     def is_in(self, what: str) -> bool:
         """Whether it belongs to a label or one of the groups above."""
         if what == EVERYTHING:
-            return True
+            return self.folder != REFERENCE
         if what == SIGHTINGS:
             return bool(labels_of(self.folder))
         if what == UNSORTED:
@@ -390,30 +435,41 @@ class Item(NamedTuple):
         return what == self.folder or what in labels_of(self.folder)
 
 
+@exclusive
 def scan(root: Path) -> list[Item]:
-    """Everything in the archive except reference photos, newest first."""
-    items = []
+    """Everything in the archive, newest first."""
+    items: dict[tuple[str, str], Item] = {}
     for camera in camera_folders(root):
-        for folder in (camera, *(p for p in camera.iterdir() if p.is_dir())):
-            if folder.name == REFERENCE or folder.name.startswith((".", "@")):
+        for folder in (camera, *(path for path in _content(camera) if path.is_dir())):
+            if folder.name.startswith((".", "@")):
                 continue
-            names = {path.name for path in folder.iterdir()}
+            names = {path.name for path in _content(folder)}
             photos = {name.removesuffix(PHOTO) for name in names if name.endswith(PHOTO)}
             clips = {name.removesuffix(VIDEO) for name in names if name.endswith(VIDEO)}
             for stem in photos | clips:
                 taken = capture_time(stem)
-                items.append(
-                    Item(
-                        taken.isoformat() if taken else "",
-                        camera.name,
-                        stem,
-                        None if folder == camera else folder.name,
-                        stem in photos,
-                        stem in clips,
-                    )
+                item = Item(
+                    taken.isoformat() if taken else "",
+                    camera.name,
+                    stem,
+                    None if folder == camera else folder.name,
+                    stem in photos,
+                    stem in clips,
                 )
-    items.sort(reverse=True)
-    return items
+                if other := items.get((camera.name, stem)):
+                    # Somebody moved the photo without its clip. They are still one.
+                    item = (item if item.has_photo else other)._replace(
+                        has_photo=item.has_photo or other.has_photo,
+                        has_clip=item.has_clip or other.has_clip,
+                    )
+                items[camera.name, stem] = item
+    return sorted(items.values(), key=lambda item: item[:3], reverse=True)
+
+
+def newest_label(root: Path) -> str:
+    """When the newest photo with a label was taken, or "" when none has one."""
+    undecided = (None, UNCERTAIN, REFERENCE, *LEGACY_FOLDERS)
+    return next((item.taken for item in scan(root) if item.folder not in undecided), "")
 
 
 def shrink(picture: Path | bytes, target: Path, size: int) -> bytes:
@@ -451,6 +507,7 @@ def find_still(
     root: Path, camera_folder: str, video_id: str, uploaded: datetime | None
 ) -> tuple[str | None, bool]:
     """The archived photo that a clip belongs to, and whether that already has a clip.
+    For a clip that is stored alone, it is the frame that stands in for the photo.
 
     Reveal stamps a clip with its upload time, so the clip number ties it to
     its still (file names with "-V-"): the newest one with that number taken
@@ -462,8 +519,14 @@ def find_still(
     if not camera_dir.is_dir():
         return None, False
     # Without a photo, a clip is stored under its own id.
-    if any(camera_dir.rglob(f"*_{safe_name(video_id)}{VIDEO}")):
-        return None, True
+    if alone := next(camera_dir.rglob(f"*_{safe_name(video_id)}{VIDEO}"), None):
+        return photo_of(alone.relative_to(base).as_posix()), True
+    if not (photo := _still_of(camera_dir, video_id, uploaded)):
+        return None, False
+    return photo.relative_to(base).as_posix(), photo.with_name(video_of(photo.name)).exists()
+
+
+def _still_of(camera_dir: Path, video_id: str, uploaded: datetime | None) -> Path | None:
     number = clip_number(video_id)
     best: tuple[datetime | timedelta, Path] | None = None
     for photo in camera_dir.rglob(f"*-V-*{PHOTO}"):
@@ -479,10 +542,51 @@ def find_still(
             gap = abs(uploaded - taken)
             if gap <= timedelta(minutes=5) and (not best or gap < best[0]):
                 best = gap, photo
-    if not best:
-        return None, False
-    photo = best[1]
-    return photo.relative_to(base).as_posix(), photo.with_name(video_of(photo.name)).exists()
+    return best[1] if best else None
+
+
+@exclusive
+def pair_clips(
+    root: Path, cameras: Iterable[str], decided: Callable[[str], bool]
+) -> list[tuple[str, str]]:
+    """Put clips that were stored alone next to their photo, which came later.
+
+    `decided` tells whether the label of a photo has to stay. Returns the names of
+    the frames that stood in for the photos, and of those photos.
+    """
+    base = root.resolve()
+    pairs = []
+    for camera in cameras:
+        for clip in sorted((base / camera).rglob(f"*{VIDEO}")):
+            alone = re.fullmatch(r"([\d-]{10}_[\d-]{8})_(.+)", clip.name.removesuffix(VIDEO))
+            if "-V-" in clip.name or not alone or clip.parent.name == REFERENCE:
+                continue
+            uploaded = capture_time(clip.name)
+            photo = _still_of(base / camera, alone.group(2), uploaded)
+            if not photo or photo.with_name(video_of(photo.name)).exists():
+                continue
+            if uploaded and uploaded - capture_time(photo.name) > SAME_CLIP:
+                continue  # Probably from another card with the same numbers.
+            relative = photo.relative_to(base).as_posix()
+            seen = labels_of(folder_of(clip.relative_to(base).as_posix()))
+            known = labels_of(folder_of(relative))
+            if seen - known and not decided(relative):  # What the clip shows counts, too.
+                photo = base / move_to_category(root, relative, category_folder(seen | known))
+            clip.replace(photo.with_name(video_of(photo.name)))
+            clip.with_name(photo_of(clip.name)).unlink(missing_ok=True)
+            if clip.parent != base / camera and not any(clip.parent.iterdir()):
+                clip.parent.rmdir()
+            pairs.append((photo_of(clip.name), photo.name))
+    return pairs
+
+
+def earlier_folder(root: Path, camera_id: str, name: str) -> str | None:
+    """The folder that has photos of a camera: the one with its present name, or else
+    that of an earlier name."""
+    if name in camera_names(root):
+        return name
+    pattern = f"*_{safe_name(camera_id)}-*{PHOTO}"
+    return next((c.name for c in camera_folders(root) if any(c.rglob(pattern))), None)
 
 
 def find_copies(root: Path, cameras: Iterable[str]) -> list[Path]:
@@ -497,6 +601,8 @@ def find_copies(root: Path, cameras: Iterable[str]) -> list[Path]:
         paired: dict[tuple[str, int], list[Path]] = {}
         alone: dict[tuple[str, int], list[Path]] = {}
         for clip in (base / camera).rglob(f"*{VIDEO}"):
+            if clip.parent.name == REFERENCE:
+                continue  # A person chose the still of this one.
             group = paired if "-V-" in clip.name else alone  # As in find_still.
             key = clip_number(clip.name), clip.stat().st_size
             if key[0]:
@@ -512,6 +618,7 @@ def find_copies(root: Path, cameras: Iterable[str]) -> list[Path]:
     return copies
 
 
+@exclusive
 def remove_copies(root: Path, cameras: Iterable[str]) -> int:
     """Delete those copies and the stills that were taken from them."""
     copies = find_copies(root, cameras)
@@ -524,6 +631,7 @@ def remove_copies(root: Path, cameras: Iterable[str]) -> int:
     return len(copies)
 
 
+@exclusive
 def reunite_clips(root: Path, cameras: Iterable[str]) -> list[str]:
     """Put clips that lie unsorted in a camera folder next to their sorted photo.
 

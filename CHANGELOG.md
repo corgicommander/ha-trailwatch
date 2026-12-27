@@ -8,12 +8,14 @@
   server is needed. Existing installations keep their server until you choose
   **Built-in wildlife model** under Configure → Classification.
 - **Trail cameras page** in the sidebar: look through all photos and videos by day, with
-  filters, zoom and video playback, correct labels, and download one or many.
+  filters, zoom and video playback, correct labels, and download one, many, or everything
+  of a period.
 - **Fetch older photos**: at the end of that page, and as a button of the integration. The
   first sync also goes back further than the newest 100 photos per camera, as far as
   Reveal allows.
 - **Undo** and a zoomable photo in the review card. Labels can also be corrected from an
   alert.
+- When you ask for a video, your phone tells you once it is there.
 - The Reveal password can be changed (⋮ → Reconfigure), and Home Assistant asks for it
   when Reveal no longer accepts the saved one.
 - Repairs notices when the classifier server refuses photos, for example because of a
@@ -26,7 +28,9 @@
   photo, and the answer to Ask AI went to whichever photo was shown when it arrived.
 - **Sightings could be lost**: a photo was never looked at again when the AI or the
   classifier failed, or when Home Assistant restarted at that moment. It now waits and
-  is tried again for about a day, then goes to Needs review.
+  is tried again for about 17 hours, then goes to Needs review.
+- After a long outage, new photos beyond the newest 100 of a camera were never fetched.
+- A photo that arrives only in part no longer counts as empty.
 - An unsure or unusable AI answer counted as an empty photo. It goes to Needs review now.
 - Videos were downloaded and stored a second time when the classifier server was slow to
   answer at start-up, and when the integration was added again.
@@ -46,17 +50,22 @@
 - "Never notify for" and "Label aliases" can be emptied.
 - A slow video, a slow AI provider or a sleeping classifier server no longer holds up new
   photos or the start of Home Assistant.
-- Serial numbers and locations of cameras and links that open photos no longer appear in
-  diagnostics, logs and the recorded history.
+- Serial numbers and locations of cameras no longer appear in diagnostics, logs and the
+  recorded history, and links that open photos no longer in diagnostics and logs.
 
 ### Changed
 
 - Names of several words are written with an underscore in folders and labels
   (`mountain_lion`). `puma` and `cougar` become `mountain_lion`, `possum` becomes
-  `opossum`, and `groundhog` becomes `woodchuck`. A label alias overrides this.
-- `tactacam_reveal.classify_archive` can only be used by administrators and automations,
-  and leaves photos alone that you sorted by hand. The other actions need the permission
-  to control the integration's entities.
+  `opossum`, `groundhog` becomes `woodchuck`, `hog` becomes `boar`, `cattle` becomes `cow`,
+  and cars, trucks and ATVs become `vehicle`. A label alias overrides this. Photos that are
+  sorted already stay where they are.
+- `tactacam_reveal.classify_archive` can only be used by administrators and automations.
+  `include_sorted` leaves photos alone that you sorted by hand, and those sorted before
+  this version, because nobody kept track of who sorted them. The new `include_by_hand`
+  includes all of them. The other actions need the permission to control the integration's
+  entities.
+- When archived photos are classified again, their videos are looked at as well.
 - With **Sort new photos and videos** turned off, videos are no longer sorted either, and
   the processing buttons skip cameras for which sorting is off.
 - Events have a new field `taken`: when the photo was taken, with the time zone.

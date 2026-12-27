@@ -9,7 +9,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from aiohttp import ClientError, ClientResponse, ClientTimeout
+from aiohttp import ClientConnectionError, ClientError, ClientResponse, ClientTimeout
 
 from homeassistant.components.ffmpeg import get_ffmpeg_manager
 from homeassistant.core import HomeAssistant
@@ -38,13 +38,15 @@ from .const import (
 from .labels import (
     COMMON_LABELS,
     FALSE_POSITIVES,
+    GENERIC_LABELS,
     GENUS_NAMES,
     UNCERTAIN,
     category_folder,
     common_name,
+    is_bird,
     is_unsure,
     parse_aliases,
-    simplify,
+    renamed,
     split_labels,
 )
 from .local_model import LocalModel, ModelError
@@ -106,6 +108,10 @@ class NotClassifiedError(Exception):
 
 class NotReadyError(NotClassifiedError):
     """The built-in model is still being set up: wait, this is not a failure."""
+
+
+class RefusedError(NotClassifiedError):
+    """The local model has a problem at the moment and looks at nothing."""
 
 
 @dataclass
@@ -239,7 +245,11 @@ class MediaClassifier:
             local=local,
             subject=local.get("common_name") or "",
             confidence=f"{local.get('score') or 0:.2f}",
-            reason=f"The local model was not confident about the {medium}.",
+            reason=(
+                f"The local model was not confident about the {medium}."
+                if local.get("whole", True)
+                else "The photo did not arrive completely."
+            ),
         )
 
     # ----------------------------------------------------------- local model
@@ -295,7 +305,7 @@ class MediaClassifier:
         if not self.model.ready:
             call.close()
             if self.model.failed:
-                return None, NotClassifiedError(f"Built-in model: {self.model.error}")
+                return None, RefusedError(f"Built-in model: {self.model.error}")
             return None, NotReadyError("The built-in model is still being set up")
         try:
             return await call, None
@@ -307,7 +317,7 @@ class MediaClassifier:
         self, path: Path, endpoint: str, content_type: str, timeout: int
     ) -> tuple[dict[str, Any] | None, Exception | None]:
         if self.server_online() is False:  # Checked every minute.
-            return None, NotClassifiedError("The classifier server is offline")
+            return None, RefusedError("The classifier server is offline")
         content = await self.hass.async_add_executor_job(path.read_bytes)
         params = {"country": self.country, "admin1_region": self.region}
         headers = {"Content-Type": content_type}
@@ -329,6 +339,9 @@ class MediaClassifier:
                 answer = None if refusal else await response.json()
             if not refusal and not isinstance(answer, dict):
                 refusal = "unexpected answer"
+        except ClientConnectionError as err:
+            _LOGGER.debug("The classifier server cannot be reached: %s", err)
+            return None, RefusedError(f"Classifier server: {err or type(err).__name__}")
         except (ClientError, TimeoutError, OSError, ValueError) as err:
             reason = str(err) or type(err).__name__
         else:
@@ -345,17 +358,34 @@ class MediaClassifier:
         name = (subject.get("common_name") or "").lower()
         if subject.get("kind") in ("blank", "unknown") or name in ("", "unknown", "no cv result"):
             return None
-        if name in self.aliases:
-            return category_folder(self.aliases[name])
+        if own := renamed(name, self.aliases):
+            return own
         if name in ("human", "vehicle", "bird"):
             return name
         genus = (subject.get("taxonomy") or {}).get("genus") or ""
-        if name.endswith(" species"):
-            return GENUS_NAMES.get(genus or name.removesuffix(" species"))
-        if not genus:
-            return None
         short = common_name(name)
-        return category_folder(self.aliases.get(short, short))
+        if name.endswith(" species"):
+            short = GENUS_NAMES.get(genus or name.removesuffix(" species"))
+        elif not genus and ("taxonomy" in subject or short not in GENERIC_LABELS):
+            # Only a family or less. The server names the other frames of a clip
+            # without their taxonomy: there the name itself has to be known.
+            return None
+        return (renamed(short, self.aliases) or category_folder(short)) if short else None
+
+    def frame_showing(self, local: dict[str, Any] | None, labels: set[str]) -> float | None:
+        """The second of a clip at which one of these is seen, unless its most telling
+        frame already shows it."""
+
+        def shows(frame: dict[str, Any]) -> bool:
+            return any(
+                self.label_for(subject) in labels and (subject.get("score") or 0) >= self.min_score
+                for subject in frame.get("subjects") or [frame]
+            )
+
+        if not local or shows(local):
+            return None
+        frames = (f for f in local.get("frames") or [] if isinstance(f, dict) and "time" in f)
+        return next((frame["time"] for frame in frames if shows(frame)), None)
 
     def _decide_local(self, local: dict[str, Any], medium: str) -> Classification | None:
         """The local model's verdict, or None when it is not sure enough."""
@@ -370,18 +400,19 @@ class MediaClassifier:
                 if label is None or score < self.min_score:
                     continue
                 labels[label] = max(score, labels.get(label, 0))
-                # Whoever wants no alerts for birds still wants them for turkeys.
-                bird = (subject.get("taxonomy") or {}).get("class") == "aves"
-                if bird and label not in COMMON_LABELS:
+                aves = (subject.get("taxonomy") or {}).get("class") == "aves"
+                if is_bird(label) or (aves and label not in COMMON_LABELS):
                     groups[label] = "bird"
         seen = _detected(local)
         name, score = local.get("common_name") or "", local.get("score") or 0
         prefix = "Local model" if medium == "photo" else f"Local model, from the {medium}"
         base = {"source": "local", "local": local, "confidence": f"{score:.2f}"}
+        ignored = labels.pop(FALSE_POSITIVES, None)  # An alias such as "vehicle=none".
         if labels:
-            if seen["human"] >= MIN_DETECTION:
-                labels.setdefault("human", seen["human"])
-            only_people = not labels.keys() - {"human", "vehicle"}
+            person, vehicle = (renamed(n, self.aliases) or n for n in ("human", "vehicle"))
+            if seen["human"] >= MIN_DETECTION and person != FALSE_POSITIVES:
+                labels.setdefault(person, seen["human"])
+            only_people = not labels.keys() - {person, vehicle}
             if only_people and seen["animal"] >= MIN_DETECTION and self.has_ai:
                 return None  # There is also an animal, which only the AI can name.
             best = f"{name} ({score:.0%})" if self.label_for(local) in labels else ""
@@ -394,15 +425,16 @@ class MediaClassifier:
                 groups=groups,
                 **base,
             )
-        if (
+        if ignored or (
             score >= self.min_score
+            and local.get("whole", True)  # The animal can be in the part that is missing.
             and max(seen.values()) < BLANK_MAX_DETECTION
             and all(frame.get("kind") == "blank" for frame in (local, *frames))
         ):
             return Classification(
                 category=FALSE_POSITIVES,
-                subject="nothing",
-                reason=f"{prefix}: blank ({score:.0%}).",
+                subject=name if ignored else "nothing",
+                reason=f"{prefix}: {name} ({score:.0%}).",
                 **base,
             )
         return None
@@ -516,8 +548,8 @@ class MediaClassifier:
             data = inner if isinstance(inner, dict) else data
         answer = _text(data.get("category")).strip()
         confidence = _text(data.get("confidence")).strip().lower() or "low"
-        names = split_labels(answer, self.aliases)
-        labels = sorted({simplify(name) for name in names})
+        names = split_labels(answer)
+        labels = split_labels(answer, self.aliases, short=True)
         result = Classification(
             category=category_folder(labels),
             labels=labels,
@@ -525,6 +557,7 @@ class MediaClassifier:
             reason=_text(data.get("reason")),
             source="ai",
             confidence=confidence,
+            groups={label: "bird" for label in labels if is_bird(label)},
             ai_calls=1,
         )
         doubtful = (

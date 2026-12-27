@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -11,7 +12,11 @@ import pytest
 from homeassistant.config_entries import SOURCE_USER
 from homeassistant.data_entry_flow import FlowResultType
 
-from custom_components.tactacam_reveal.api import RevealAuthenticationError, RevealError
+from custom_components.tactacam_reveal.api import (
+    RevealAuthenticationError,
+    RevealError,
+    RevealLockedError,
+)
 
 ACCOUNT = {"username": " Me@Example.com ", "password": "secret"}
 CAN_SEE = {"supported_features": 3}
@@ -56,6 +61,7 @@ async def test_two_pages_to_a_working_setup(hass, setup, reveal):
     [
         (RevealAuthenticationError("no"), "invalid_auth"),
         (RevealError("TimeoutError"), "cannot_connect"),
+        (RevealLockedError("Password attempts exceeded"), "too_many_attempts"),
     ],
 )
 async def test_sign_in_problems(hass, setup, reveal, error, message):
@@ -110,6 +116,22 @@ async def test_same_account_twice(hass, setup, reveal):
     await setup(unique_id="me@example.com")
     _, result = await start(hass)
     assert (result["type"], result["reason"]) == (FlowResultType.ABORT, "already_configured")
+
+
+async def test_attempt_left_halfway(hass, setup, reveal):
+    """It does not get in the way of the next one."""
+    await start(hass)
+    _, page = await start(hass)
+    assert page["step_id"] == "classifier"
+
+
+async def test_state_outside_the_united_states(hass, setup, reveal):
+    """The model has no rules for the states of other countries."""
+    flow, _ = await start(hass)
+    result = await hass.config_entries.flow.async_configure(
+        flow["flow_id"], {"classifier": "built_in", "country": "CA", "admin1_region": "Ontario"}
+    )
+    assert result["options"]["admin1_region"] == "Ontario"
 
 
 async def test_change_password(hass, setup, reveal):
@@ -208,6 +230,24 @@ async def test_video_requests(hass, setup, reveal):
     await options(hass, entry, "downloads", {**page, "auto_request_videos": True}, {})
     assert "video_request_labels" not in entry.options
     assert entry.options["false_positive_retention_days"] == 30
+
+
+async def test_country_of_three_letters(hass, setup, reveal):
+    """Older versions took it as text. Saving the page must not lose it."""
+    entry = await setup({"country": "USA", "ai_task_entity": "ai_task.fast"})
+    hass.states.async_set("ai_task.fast", "idle", CAN_SEE)
+    page = await options(hass, entry, "classification")
+    [field] = [k for k in page["data_schema"].schema if k == "country"]
+    assert field.description == {"suggested_value": "US"}
+
+
+async def test_renamed_camera(hass, setup, reveal):
+    """Its settings come under its new name."""
+    entry = await setup()
+    names = SimpleNamespace(folders={"CAM1": "Back_Field"}, camera_title=lambda _: "North Stand")
+    entry.runtime_data = names
+    page = await options(hass, entry, "cameras", {"cameras": ["Back_Field"]})
+    assert page["description_placeholders"]["camera"] == "North Stand"
 
 
 async def test_camera_settings(hass, setup, reveal):

@@ -258,7 +258,11 @@ def async_register_websocket(hass: HomeAssistant) -> None:
 
 
 async def async_register_panels(hass: HomeAssistant, url: str) -> None:
-    """Register the gallery in the sidebar, and the photo page without an entry."""
+    """Register the gallery in the sidebar, and the photo page without an entry.
+
+    Both fill the screen and keep clear of a phone's notch themselves: padding
+    around them would push their lower end off the screen.
+    """
     await panel_custom.async_register_panel(
         hass,
         frontend_url_path="trailwatch",
@@ -267,6 +271,7 @@ async def async_register_panels(hass: HomeAssistant, url: str) -> None:
         sidebar_title="Trail cameras",
         sidebar_icon="mdi:paw",
         require_admin=False,
+        handle_safe_area=True,
     )
     await panel_custom.async_register_panel(
         hass,
@@ -274,4 +279,5 @@ async def async_register_panels(hass: HomeAssistant, url: str) -> None:
         webcomponent_name="tactacam-photo-panel",
         module_url=f"{url}/photo-page.js",
         require_admin=False,
+        handle_safe_area=True,
     )

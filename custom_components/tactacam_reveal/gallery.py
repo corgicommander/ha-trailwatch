@@ -6,6 +6,7 @@ import asyncio
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from datetime import datetime, timedelta
+import hmac
 from http import HTTPStatus
 from pathlib import Path
 import secrets
@@ -19,8 +20,10 @@ import voluptuous as vol
 
 from homeassistant.components import websocket_api
 from homeassistant.components.http.auth import async_sign_path
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.http import KEY_HASS, HomeAssistantView
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.http import KEY_AUTHENTICATED, KEY_HASS, HomeAssistantView
+from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
 
 from .archive import (
     EVERYTHING,
@@ -40,7 +43,7 @@ from .archive import (
 )
 from .const import DOMAIN
 from .coordinator import coordinators
-from .labels import FALSE_POSITIVES, UNCERTAIN, labels_of, pretty_category
+from .labels import FALSE_POSITIVES, REFERENCE, UNCERTAIN, labels_of, pretty_category
 from .photo_page import may_control
 from .videos import async_frame
 
@@ -51,6 +54,7 @@ MAX_BYTES = 4_000_000_000
 MAX_FILES = 5000
 DOWNLOAD_TIME = timedelta(hours=1)
 DATA_DOWNLOADS = f"{DOMAIN}_downloads"
+DATA_SECRET = f"{DOMAIN}_thumbnail_secret"
 
 
 def _titles(hass: HomeAssistant) -> dict[str, str]:
@@ -64,22 +68,25 @@ def _titles(hass: HomeAssistant) -> dict[str, str]:
 
 # --------------------------------------------------------------------- listing
 
+DAY = vol.Any(None, vol.Match(r"^\d{4}-\d{2}-\d{2}$"))
 FILTER = {
     vol.Optional("camera"): vol.Any(None, str),
     vol.Optional("what", default=SIGHTINGS): str,
     vol.Optional("videos", default=False): bool,
-    # Only what was taken on this day or earlier.
-    vol.Optional("until"): vol.Any(None, vol.Match(r"^\d{4}-\d{2}-\d{2}$")),
+    # The first and the last day.
+    vol.Optional("since"): DAY,
+    vol.Optional("until"): DAY,
 }
 
 
 def _select(items: Iterable[Item], wanted: dict[str, Any]) -> list[Item]:
-    camera, until = wanted.get("camera"), wanted.get("until")
+    camera, since, until = wanted.get("camera"), wanted.get("since"), wanted.get("until")
     return [
         item
         for item in items
         if (not camera or item.camera == camera)
         and (not wanted["videos"] or item.has_clip)
+        and (not since or item.taken[:10] >= since)
         and (not until or item.taken[:10] <= until)
         and item.is_in(wanted["what"])
     ]
@@ -87,9 +94,13 @@ def _select(items: Iterable[Item], wanted: dict[str, Any]) -> list[Item]:
 
 def _counts(items: list[Item], wanted: dict[str, Any]) -> dict[str, Any]:
     """How much there is to see with every other choice of one filter."""
-    here = _select(items, {**wanted, "what": EVERYTHING})
+    here = [
+        item
+        for what in (EVERYTHING, REFERENCE)
+        for item in _select(items, {**wanted, "what": what})
+    ]
     labels = Counter(label for item in here for label in labels_of(item.folder))
-    groups = (SIGHTINGS, UNCERTAIN, FALSE_POSITIVES, UNSORTED, EVERYTHING)
+    groups = (SIGHTINGS, UNCERTAIN, FALSE_POSITIVES, UNSORTED, REFERENCE, EVERYTHING)
     anywhere = _select(items, {**wanted, "camera": None})
     return {
         "labels": dict(sorted(labels.items())),
@@ -138,14 +149,6 @@ async def ws_gallery(
         page = [item for item in selected if item[:3] < tuple(after)]
     page, more = page[: msg["limit"]], len(page) > msg["limit"]
 
-    def sign(item: Item) -> str:
-        return async_sign_path(
-            hass,
-            f"/api/{DOMAIN}/thumbnail/{item.camera}/{item.name}",
-            timedelta(hours=12),
-            refresh_token_id=connection.refresh_token_id,
-        )
-
     result: dict[str, Any] = {
         "items": [
             {
@@ -154,7 +157,7 @@ async def ws_gallery(
                 "category": pretty_category(item.folder) if item.folder else "Not sorted yet",
                 "taken": item.taken or None,
                 "video": item.has_clip,
-                "thumbnail": sign(item),
+                "thumbnail": _thumbnail_link(hass, f"{item.camera}/{item.name}"),
             }
             for item in page
         ],
@@ -172,6 +175,22 @@ async def ws_gallery(
 # ------------------------------------------------------------------ thumbnails
 
 
+def _key(hass: HomeAssistant, path: str, weeks_ago: int = 0) -> str:
+    """What opens a small picture without signing in, for one to two weeks.
+
+    A signature by Home Assistant is different in every answer, so that browsers
+    would fetch all pictures again and again. It also ends with a restart, and
+    every old link that a page still uses then counts as a failed login.
+    """
+    week = int(dt_util.utcnow().timestamp() // 604800) - weeks_ago
+    secret = hass.data[DATA_SECRET].encode()
+    return hmac.new(secret, f"{week}/{path}".encode(), "sha256").hexdigest()[:32]
+
+
+def _thumbnail_link(hass: HomeAssistant, path: str) -> str:
+    return f"/api/{DOMAIN}/thumbnail/{path}?key={_key(hass, path)}"
+
+
 def _read(path: Path) -> bytes | None:
     return path.read_bytes() if path.is_file() else None
 
@@ -181,6 +200,7 @@ class ThumbnailView(HomeAssistantView):
 
     url = f"/api/{DOMAIN}/thumbnail/{{camera}}/{{file}}"
     name = f"api:{DOMAIN}:thumbnail"
+    requires_auth = False  # Checked below: by its key, or signed for an alert.
 
     def __init__(self) -> None:
         self._slots = asyncio.Semaphore(3)
@@ -188,6 +208,12 @@ class ThumbnailView(HomeAssistantView):
     async def get(self, request: web.Request, camera: str, file: str) -> web.Response:
         """Answer from the cache, or make the picture now."""
         hass = request.app[KEY_HASS]
+        given = request.query.get("key", "")
+        keys = (_key(hass, f"{camera}/{file}", weeks_ago) for weeks_ago in (0, 1))
+        if not request[KEY_AUTHENTICATED] and not any(
+            hmac.compare_digest(given.encode(), key.encode()) for key in keys
+        ):
+            return web.Response(status=HTTPStatus.NOT_FOUND)
         _, root = archive_location(hass)
         path = await hass.async_add_executor_job(locate_media, root, f"{camera}/{file}")
         if path is None:
@@ -207,8 +233,11 @@ class ThumbnailView(HomeAssistantView):
                     content = await hass.async_add_executor_job(
                         shrink, picture, target, THUMBNAIL_SIZE
                     )
-                except (OSError, ValueError):  # Not a picture after all.
-                    return web.Response(status=HTTPStatus.NOT_FOUND)
+                except (OSError, ValueError):
+                    # Browsers can show the part of a photo that did arrive.
+                    content = await hass.async_add_executor_job(_read, path) or b""
+                    if not content.startswith(b"\xff\xd8"):  # Not a picture after all.
+                        return web.Response(status=HTTPStatus.NOT_FOUND)
         return web.Response(
             body=content,
             content_type="image/jpeg",
@@ -228,11 +257,18 @@ class Packed(NamedTuple):
     taken: datetime | None
 
 
+class Download(NamedTuple):
+    """A prepared zip."""
+
+    made: float
+    name: str
+    files: list[Packed]
+
+
 def _pack(
     root: Path, items: list[Item], titles: dict[str, str], *, photos: bool, videos: bool
 ) -> list[Packed]:
     """What goes into the zip, with a unique name for every file."""
-    base = root.resolve()
     used: Counter[str] = Counter()
     packed = []
     for item in items:
@@ -245,22 +281,25 @@ def _pack(
             (photos, item.has_photo, photo_of(item.path), ".jpg"),
             (videos, item.has_clip, video_of(item.path), ".mp4"),
         ):
-            if wanted and there:
-                path = base / relative
+            # It may have been sorted since the list was made.
+            if wanted and there and (path := locate_media(root, relative)):
                 packed.append(
                     Packed(relative, path.stat().st_size, name + ending, capture_time(item.stem))
                 )
     return packed
 
 
+# Photos and clips as [camera, file].
+CHOSEN = vol.All([vol.All([str], vol.Length(min=2, max=2))], vol.Length(max=MAX_FILES))
+
+
 @websocket_api.websocket_command(
     {
         vol.Required("type"): f"{DOMAIN}/download",
-        # Either single items as [camera, file], or everything a filter shows.
-        vol.Exclusive("items", "what_to_pack"): vol.All(
-            [vol.All([str], vol.Length(min=2, max=2))], vol.Length(max=MAX_FILES)
-        ),
+        # Either single items, or everything a filter shows with exceptions.
+        vol.Exclusive("items", "what_to_pack"): CHOSEN,
         vol.Exclusive("filter", "what_to_pack"): FILTER,
+        vol.Optional("except", default=[]): CHOSEN,
         vol.Optional("photos", default=True): bool,
         vol.Optional("videos", default=True): bool,
         # Only count, for the question what to download.
@@ -281,7 +320,9 @@ async def ws_download(
             chosen = {tuple(item) for item in msg["items"]}
             items = [item for item in items if (item.camera, item.name) in chosen]
         else:
+            left_out = {tuple(item) for item in msg["except"]}
             items = _select(items, msg.get("filter") or {"what": SIGHTINGS, "videos": False})
+            items = [item for item in items if (item.camera, item.name) not in left_out]
         return _pack(root, items, titles, photos=msg["photos"], videos=msg["videos"])
 
     files = await hass.async_add_executor_job(prepare)
@@ -299,16 +340,19 @@ async def ws_download(
         return
     if size > MAX_BYTES or len(files) > MAX_FILES:
         connection.send_error(
-            msg["id"], "too_much", "That is too much at once. Choose fewer photos or videos."
+            msg["id"],
+            "too_much",
+            f"That is too much at once: {MAX_FILES:,} files or 4 GB are the limit."
+            " Choose fewer days.",
         )
         return
-    downloads: dict[str, tuple[float, list[Packed]]] = hass.data.setdefault(DATA_DOWNLOADS, {})
+    downloads: dict[str, Download] = hass.data.setdefault(DATA_DOWNLOADS, {})
     oldest = time.monotonic() - DOWNLOAD_TIME.total_seconds()
-    for key in [key for key, (made, _) in downloads.items() if made < oldest]:
+    for key in [key for key, download in downloads.items() if download.made < oldest]:
         del downloads[key]
     key = secrets.token_urlsafe(16)
-    downloads[key] = time.monotonic(), files
-    result["name"] = f"Trail cameras {datetime.now():%Y-%m-%d %H-%M}.zip"
+    result["name"] = f"Trail cameras {dt_util.now():%Y-%m-%d %H-%M}.zip"
+    downloads[key] = Download(time.monotonic(), result["name"], files)
     result["url"] = async_sign_path(
         hass,
         f"/api/{DOMAIN}/download/{key}",
@@ -368,17 +412,18 @@ class DownloadView(HomeAssistantView):
     async def get(self, request: web.Request, key: str) -> web.StreamResponse:
         """Pack while sending."""
         hass = request.app[KEY_HASS]
-        made, files = hass.data.get(DATA_DOWNLOADS, {}).get(key, (0, None))
-        if files is None or time.monotonic() - made > DOWNLOAD_TIME.total_seconds():
+        prepared: Download | None = hass.data.get(DATA_DOWNLOADS, {}).get(key)
+        if prepared is None or time.monotonic() - prepared.made > DOWNLOAD_TIME.total_seconds():
             return web.Response(
                 status=HTTPStatus.NOT_FOUND, text="This download is no longer available."
             )
+        files = prepared.files
         _, root = archive_location(hass)
         response = web.StreamResponse(
             headers={
                 "Content-Type": "application/zip",
                 "Content-Length": str(zip_size(files)),
-                "Content-Disposition": 'attachment; filename="Trail cameras.zip"',
+                "Content-Disposition": f'attachment; filename="{prepared.name}"',
                 "Cache-Control": "no-store",
             }
         )
@@ -390,9 +435,22 @@ class DownloadView(HomeAssistantView):
         return response
 
 
-@callback
-def async_register(hass: HomeAssistant) -> None:
+def _secret_store(hass: HomeAssistant) -> Store[dict[str, str]]:
+    return Store(hass, 1, f"{DOMAIN}.thumbnails", private=True)
+
+
+async def async_remove(hass: HomeAssistant) -> None:
+    """Delete what is stored for the gallery."""
+    await _secret_store(hass).async_remove()
+
+
+async def async_register(hass: HomeAssistant) -> None:
     """Register the commands and links of the gallery."""
+    store = _secret_store(hass)
+    if not (stored := await store.async_load()):
+        stored = {"secret": secrets.token_hex()}
+        await store.async_save(stored)
+    hass.data[DATA_SECRET] = stored["secret"]
     websocket_api.async_register_command(hass, ws_gallery)
     websocket_api.async_register_command(hass, ws_download)
     hass.http.register_view(ThumbnailView())

@@ -27,6 +27,8 @@ _REJECTED = {
     "UserNotConfirmedException",
     "UserNotFoundException",
 }
+# "Password attempts exceeded" has the code of a wrong password, but passes.
+_LOCKED = {"LimitExceededException", "TooManyFailedAttemptsException", "TooManyRequestsException"}
 _TIMEOUT = ClientTimeout(total=60, connect=15)
 # Clips are 10 to 20 MB and can arrive slowly.
 _DOWNLOAD_TIMEOUT = ClientTimeout(total=300, connect=15, sock_read=60)
@@ -38,6 +40,10 @@ class RevealError(Exception):
 
 class RevealAuthenticationError(RevealError):
     """Reveal rejected the account's email or password."""
+
+
+class RevealLockedError(RevealError):
+    """Too many wrong passwords; signing in is blocked for a while."""
 
 
 class RevealRefusedError(RevealError):
@@ -92,8 +98,9 @@ class RevealApi:
             raise self._rejected from err
         except CognitoError as err:
             code = err.response.get("Error", {}).get("Code")
-            # "Password attempts exceeded" has the same code, but passes.
-            if code in _REJECTED and "attempts exceeded" not in str(err).lower():
+            if code in _LOCKED or "attempts exceeded" in str(err).lower():
+                raise RevealLockedError(f"Unable to sign in: {err}") from err
+            if code in _REJECTED:
                 self._rejected = RevealAuthenticationError(str(err))
                 raise self._rejected from err
             raise RevealError(f"Unable to sign in: {err}") from err

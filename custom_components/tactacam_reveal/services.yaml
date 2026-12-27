@@ -41,6 +41,10 @@ classify_archive:
       default: false
       selector:
         boolean:
+    include_by_hand:
+      default: false
+      selector:
+        boolean:
 relabel:
   fields:
     media_content_id:

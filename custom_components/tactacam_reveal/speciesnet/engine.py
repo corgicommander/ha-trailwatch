@@ -133,7 +133,7 @@ class Engine:
         with tempfile.TemporaryDirectory(prefix="trailwatch-") as folder:
             files = stills(ffmpeg, path, Path(folder), count)
             frames = [
-                {"time": seconds, **self.photo(images.load(str(file)), country, region)}
+                {"time": seconds, **self.photo(images.load(str(file))[0], country, region)}
                 for file, seconds in files
             ]
             best = max(range(len(frames)), key=lambda i: telling(frames[i]))

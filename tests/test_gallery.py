@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import timedelta
 import io
 from pathlib import Path
+from unittest.mock import patch
 import zipfile
 
 from PIL import Image
@@ -55,7 +56,7 @@ async def ws(hass, setup, hass_ws_client):
 
     async def connect():
         assert await async_setup_component(hass, "http", {})
-        async_register(hass)
+        await async_register(hass)
         await setup()
         client = await hass_ws_client(hass)
 
@@ -81,6 +82,14 @@ async def ws(hass, setup, hass_ws_client):
         ({"what": "everything", "videos": True}, ["deer", "doubtful"]),
         ({"camera": "Creek"}, ["turkey"]),
         ({"until": f"{ago(hours=30):%Y-%m-%d}"}, ["turkey"]),
+        (
+            {
+                "what": "everything",
+                "since": f"{ago(hours=30):%Y-%m-%d}",
+                "until": f"{ago(hours=30):%Y-%m-%d}",
+            },
+            ["turkey", "doubtful"],
+        ),
         ({"what": "moose"}, []),
     ],
 )
@@ -103,6 +112,7 @@ async def test_counts_and_pages(hass, pictures, ws):
         "uncertain": 1,
         "falsepositives": 1,
         "unsorted": 1,
+        "reference": 1,
         "everything": 6,
     }
     assert result["counts"]["cameras"] == {"Back_Field": 2, "Creek": 1}
@@ -123,7 +133,7 @@ async def test_what_is_left_to_do(hass, setup, pictures, ai, hass_ws_client, rev
     for number in range(100):
         reveal.add("CAM1", ago(hours=300 - number), number)
     assert await async_setup_component(hass, "http", {})
-    async_register(hass)
+    await async_register(hass)
     entry = await setup({"ai_task_entity": "ai_task.fast"})
     client = await hass_ws_client(hass)
     coordinator = entry.runtime_data
@@ -141,8 +151,8 @@ async def test_what_is_left_to_do(hass, setup, pictures, ai, hass_ws_client, rev
     assert await look() == (0, True)
 
 
-async def test_thumbnail(hass, pictures, ws, hass_client_no_auth):
-    """Small, cached, and only with the signed link."""
+async def test_thumbnail(hass, pictures, ws, hass_client_no_auth, freezer):
+    """Small, cached, and only with the right key."""
     send = await ws()
     item = (await send("gallery"))["result"]["items"][0]
     client = await hass_client_no_auth()
@@ -151,9 +161,19 @@ async def test_thumbnail(hass, pictures, ws, hass_client_no_auth):
         assert response.status == 200
         with Image.open(io.BytesIO(await response.read())) as image:
             assert image.size == (480, 270)
-    assert (await client.get(item["thumbnail"].split("?")[0])).status == 401
     cache = Path(hass.config.cache_path("tactacam_reveal", "thumbnails"))
     assert len(files(cache)) == 1
+    # Browsers keep the picture, because the link stays the same.
+    assert (await send("gallery"))["result"]["items"][0]["thumbnail"] == item["thumbnail"]
+    link, _, key = item["thumbnail"].partition("?")
+    other = link.replace(pictures["deer"], pictures["both"])
+    # Not 401: that would count as a failed login and could ban the phone.
+    for wrong in (link, f"{link}?key=%C3%A9", f"{other}?{key}"):
+        assert (await client.get(wrong)).status == 404
+    freezer.tick(timedelta(days=6))
+    assert (await client.get(item["thumbnail"])).status == 200
+    freezer.tick(timedelta(days=9))
+    assert (await client.get(item["thumbnail"])).status == 404
 
 
 async def test_thumbnail_of_a_broken_file(hass, archive, pictures, ws, hass_client):
@@ -164,6 +184,10 @@ async def test_thumbnail_of_a_broken_file(hass, archive, pictures, ws, hass_clie
     url = f"/api/tactacam_reveal/thumbnail/Back_Field/{pictures['deer']}"
     assert (await client.get(url)).status == 404
     assert (await client.get("/api/tactacam_reveal/thumbnail/Back_Field/x.jpg")).status == 404
+    # The upload was cut off: what is there is shown.
+    half = jpeg()[:600]
+    (archive / "Back_Field/deer" / pictures["deer"]).write_bytes(half)
+    assert await (await client.get(url)).read() == half
 
 
 def test_cleaning_thumbnails(archive, pictures, tmp_path):
@@ -193,6 +217,7 @@ async def test_download_selection(hass, archive, pictures, ws, hass_client_no_au
     response = await client.get(result["url"])
     content = await response.read()
     assert int(response.headers["Content-Length"]) == len(content)
+    assert f'filename="{result["name"]}"' in response.headers["Content-Disposition"]
     with zipfile.ZipFile(io.BytesIO(content)) as packed:
         assert packed.testzip() is None
         names = packed.namelist()
@@ -215,6 +240,53 @@ async def test_download_by_filter(hass, pictures, ws, hass_client):
     content = await (await client.get(result["url"])).read()
     with zipfile.ZipFile(io.BytesIO(content)) as packed:
         assert len(packed.namelist()) == 2
+
+
+async def test_download_with_exceptions(hass, pictures, ws):
+    """Everything that a filter shows, but not these two."""
+    send = await ws()
+    left_out = [["Back_Field", pictures["deer"]], ["Creek", pictures["turkey"]]]
+    wanted = {"filter": {"what": "sightings"}, "except": left_out, "dry_run": True}
+    result = (await send("download", **wanted))["result"]
+    assert (result["photos"], result["videos"]) == (1, 0)
+
+
+async def test_reference_photos(hass, pictures, ws, hass_client_no_auth):
+    """They have a filter of their own and are not part of anything else."""
+    send = await ws()
+    [item] = (await send("gallery", what="reference"))["result"]["items"]
+    assert (item["file"], item["category"]) == (pictures["scene"], "Reference photos")
+    client = await hass_client_no_auth()
+    assert (await client.get(item["thumbnail"])).status == 200
+
+
+async def test_clip_away_from_its_photo(hass, archive, pictures, ws):
+    """Somebody moved only the photo. The page goes on showing them as one."""
+    send = await ws()
+    clip = pictures["deer"].replace("_photo.jpg", "_video.mp4")
+    (archive / "Back_Field/deer" / clip).rename(archive / "Back_Field" / clip)
+    result = (await send("gallery", what="everything"))["result"]
+    assert result["total"] == 6
+    item = result["items"][0]
+    assert (item["file"], item["category"], item["video"]) == (pictures["deer"], "Deer", True)
+    chosen = [["Back_Field", pictures["deer"]]]
+    result = (await send("download", items=chosen, dry_run=True))["result"]
+    assert (result["photos"], result["videos"]) == (1, 1)
+
+
+async def test_folder_that_disappears(hass, archive, pictures, ws):
+    """Its last photo is sorted, or deleted, while the page reads the archive."""
+    send = await ws()
+    real = Path.iterdir
+
+    def iterdir(path):
+        if path.name == "turkey":
+            raise FileNotFoundError(path)
+        return real(path)
+
+    with patch.object(Path, "iterdir", iterdir):
+        result = (await send("gallery", what="everything"))["result"]
+    assert result["total"] == 5
 
 
 async def test_photo_sorted_before_the_download(hass, archive, pictures, ws, hass_client):

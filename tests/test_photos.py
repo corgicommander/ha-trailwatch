@@ -22,7 +22,7 @@ from custom_components.tactacam_reveal.api import (
 )
 
 from .conftest import ago
-from .fakes import archived, files, photo
+from .fakes import archived, files
 
 AI = {"ai_task_entity": "ai_task.fast"}
 
@@ -71,33 +71,29 @@ async def test_api_that_cannot_page(hass, setup, reveal, archive):
 
 
 async def test_fetch_older_photos(
-    hass, setup, reveal, archive, ai, known, freezer, classified, caplog
+    hass, setup, reveal, archive, ai, known, hass_storage, classified
 ):
     """An installation from before paging can get its older photos on request."""
-    for number in range(250):
-        reveal.add("CAM1", ago(hours=30 * 24 - number), number)
+    for number in range(1300):
+        reveal.add("CAM1", ago(hours=2000 - number), number)
     known()
+    newest = [f"{item['photoId']}:photo" for item in reveal.photos["CAM1"][:100]]
+    hass_storage["tactacam_reveal.entry.archive_v3"]["data"]["seen"] = newest[::-1]
     entry = await setup(AI, entry_id="entry")
-    # Newest first and nothing known: all of it looks like missed during an outage.
-    caplog.clear()
-    seen = len(files(archive))
+    assert files(archive) == []
     assert entry.runtime_data.older_possible
-    for number in range(250, 1300):
-        reveal.photos["CAM1"].append(photo("CAM1", ago(days=100, hours=number), number))
-    ai.calls.clear()
-    classified.clear()
     button = "button.tactacam_reveal_fetch_older_photos"
     await hass.services.async_call("button", "press", {"entity_id": button}, blocking=True)
     await hass.async_block_till_done(wait_background_tasks=True)
-    assert seen < len(files(archive)) == 1300
+    assert len(files(archive)) == 1200
     assert classified == ai.calls == []
     assert not entry.runtime_data.older_possible
-    assert "1050 older photos" in str(
+    assert "1200 older photos" in str(
         persistent_notification._async_get_or_create_notifications(hass)
     )
 
 
-async def test_older_photos_after_a_restart(hass, setup, reveal, archive):
+async def test_older_photos_after_a_restart(hass, setup, reveal, archive, freezer):
     """A long first sync goes on where it stopped."""
     for number in range(350):
         reveal.add("CAM1", ago(hours=400 - number), number)
@@ -107,8 +103,22 @@ async def test_older_photos_after_a_restart(hass, setup, reveal, archive):
     assert not entry.runtime_data.older_possible  # Nothing to offer: it is under way.
     reveal.fail_page = None
     assert await hass.config_entries.async_reload(entry.entry_id)
-    await hass.async_block_till_done(wait_background_tasks=True)
+    await poll(hass, freezer)
     assert len(files(archive)) == 350
+
+
+async def test_camera_that_leaves_during_the_search(hass, setup, reveal, freezer):
+    """Its older photos are not waited for for ever."""
+    for number in range(150):
+        reveal.add("CAM2", ago(hours=400 - number), number)
+    reveal.fail_page = 1
+    entry = await setup()
+    coordinator = entry.runtime_data
+    assert "CAM2" in coordinator._look_back
+    reveal.cameras.pop()
+    await poll(hass, freezer)
+    assert len(coordinator._look_back) == 0
+    coordinator.async_fetch_older()
 
 
 async def test_photos_deleted_in_the_app(

@@ -33,6 +33,20 @@ GENERIC_LABELS = {
     "mouse", "otter", "owl", "pig", "porcupine", "sheep", "skunk", "snake", "toad", "vulture",
     "weasel", "wolf", "woodchuck",
 }  # fmt: skip
+# Birds by the last word of their name; "bird" on an alert list means all of them.
+# Turkeys are left out on purpose: whoever wants no alerts for birds still wants those.
+_BIRDS = {
+    "blackbird", "bluebird", "bunting", "buzzard", "cardinal", "chickadee", "chicken", "cockatoo",
+    "coot", "cormorant", "crane", "creeper", "crow", "cuckoo", "dove", "duck", "eagle", "egret",
+    "emu", "falcon", "finch", "flicker", "flycatcher", "goose", "grackle", "grebe", "grosbeak",
+    "grouse", "gull", "harrier", "hawk", "heron", "hummingbird", "ibis", "jay", "junco", "kestrel",
+    "killdeer", "kingfisher", "kite", "lark", "loon", "magpie", "mallard", "martin", "merlin",
+    "nighthawk", "nuthatch", "oriole", "osprey", "ostrich", "ovenbird", "owl", "parrot",
+    "partridge", "peacock", "pelican", "pheasant", "pigeon", "plover", "quail", "raven",
+    "roadrunner", "robin", "rooster", "sandpiper", "sapsucker", "snipe", "sparrow", "starling",
+    "stork", "swallow", "swan", "tanager", "thrasher", "thrush", "titmouse", "towhee", "vulture",
+    "warbler", "waxwing", "whippoorwill", "woodcock", "woodpecker", "wren",
+}  # fmt: skip
 # What the model means when it is only sure of the genus ("odocoileus species").
 GENUS_NAMES = {
     "didelphis": "opossum",
@@ -88,17 +102,20 @@ def singular(word: str) -> str:
     return word[:-1]
 
 
-def split_labels(text: str | None, aliases: dict[str, str] | None = None) -> list[str]:
+def split_labels(
+    text: str | None, aliases: dict[str, str] | None = None, *, short: bool = False
+) -> list[str]:
     """Every label named in a text such as "Mountain lion, people" or "dog-human".
 
     Words that say nothing was seen are left out, so an empty answer gives [].
+    With `short`, a gray squirrel is just a squirrel.
     """
     found: set[str] = set()
     text = unicodedata.normalize("NFKC", text or "").lower()
     for part in re.split(r"[,;/&+|\n]|\band\b", text):
-        # "dog-human" is two labels, but "white-tailed deer" is one name.
-        for name in _join_adjectives(re.split(r"\s*-\s*(?!(?!un)\w{2,}ed\b)", part)):
-            if label := _label(name, aliases or {}):
+        # "dog-human" is two labels, but "white-tailed deer" and "8-point buck" are one.
+        for name in _join_adjectives(re.split(r"(?<!\d)\s*-\s*(?!(?!un)\w{2,}ed\b)", part)):
+            if label := _label(name, aliases or {}, short):
                 found.add(label)
     return sorted(found)
 
@@ -116,21 +133,37 @@ def _join_adjectives(words: list[str]) -> list[str]:
     return [*names, start] if start else names
 
 
-def _label(name: str, aliases: dict[str, str]) -> str:
+def _label(name: str, aliases: dict[str, str], short: bool) -> str:
+    own = {*aliases, *aliases.values()}  # The user's names are the last word.
     words = [w for w in re.split(r"[\W_]+", name) if w and w not in _WRAPPERS]
-    if words:
-        words[-1] = singular(words[-1])
+    if words and " ".join(words) not in own:
+        one = singular(words[-1])
+        # Only where that is sure: "Boots" and "James" are names of pets.
+        # An AI names animals, and in the singular if it does as it is told.
+        if short or one in _KNOWN or " ".join([*words[:-1], one]) in own | _EMPTY:
+            words[-1] = one
     plain = " ".join(words)
-    if plain not in aliases:
+    if short and plain not in own:
+        plain = simplify(plain)
+    if plain not in own:
         plain = _SAME.get(plain, plain)
-    if plain in aliases:  # The user's own name for it is the last word.
-        plain = " ".join(re.split(r"[\W_]+", aliases[plain]))
+    plain = aliases.get(plain, plain)
     return "" if plain in _EMPTY or plain == FALSE_POSITIVES else plain.replace(" ", "_")
 
 
 def is_unsure(label: str) -> bool:
     """Whether a label such as "unidentified_animal" does not name an animal."""
     return not _UNSURE.isdisjoint(label.split("_"))
+
+
+# Words of which the plural means the same.
+_KNOWN = {*GENERIC_LABELS, *_BIRDS, *_SAME, *_IRREGULAR.values(), "bird", "lion"}
+
+
+def is_bird(label: str) -> bool:
+    """Whether a label such as "blue_jay" is a kind of bird, other than a turkey."""
+    word = label.rsplit("_", 1)[-1]
+    return word != "bird" and (word in _BIRDS or word.endswith("bird"))
 
 
 def common_name(name: str) -> str:
@@ -145,18 +178,28 @@ def common_name(name: str) -> str:
 def simplify(label: str) -> str:
     """Shorten "gray_squirrel" to "squirrel", but leave "mountain_lion" alone."""
     short = common_name(label)
+    short = _SAME.get(short, short)
     return short if short in GENERIC_LABELS else label
 
 
 def parse_aliases(text: str | None) -> dict[str, str]:
-    """Read "eastern cottontail=rabbit, possum=opossum"."""
+    """Read "eastern cottontail=rabbit, woodchuck=groundhog"."""
+
+    def words(name: str) -> str:
+        return " ".join(re.findall(r"[^\W_]+", name.lower()))
+
     aliases = {}
     for pair in (text or "").split(","):
-        name, equals, alias = pair.partition("=")
-        words = re.split(r"[\W_]+", name.strip().lower())
-        if equals and alias.strip() and any(words):
-            aliases[" ".join(w for w in words if w)] = alias.strip().lower()
+        name, _, alias = pair.partition("=")
+        if words(name) and words(alias):
+            aliases[words(name)] = words(alias)
     return aliases
+
+
+def renamed(name: str, aliases: dict[str, str]) -> str | None:
+    """The label that the user gave exactly this animal, if any."""
+    plain = " ".join(re.findall(r"[^\W_]+", name.lower()))
+    return (_label(plain, aliases, False) or FALSE_POSITIVES) if plain in aliases else None
 
 
 def category_folder(labels: str | Iterable[str], aliases: dict[str, str] | None = None) -> str:
@@ -168,7 +211,13 @@ def category_folder(labels: str | Iterable[str], aliases: dict[str, str] | None 
 
 def labels_of(folder: str | None) -> set[str]:
     """The labels a category folder stands for."""
-    return set() if folder is None or folder in NON_SIGHTING_FOLDERS else set(folder.split("-"))
+    if folder is None or folder in NON_SIGHTING_FOLDERS:
+        return set()
+    labels = set(folder.split("-"))
+    # Releases before 1.1 split names of several words: "lion-mountain", "fox-red".
+    if {"lion", "mountain"} <= labels:
+        labels = labels - {"lion", "mountain"} | {"mountain_lion"}
+    return (labels - _ADJECTIVES) or labels
 
 
 def folder_name(name: str, titles: dict[str, str]) -> str | None:

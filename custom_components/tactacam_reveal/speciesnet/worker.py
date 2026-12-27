@@ -24,9 +24,6 @@ import time
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
-# Free memory (MB) needed at all, and for the faster settings. ARM processors
-# compute with 16-bit numbers, which takes half as much.
-MIN_MEMORY, FAST_MEMORY = (800, 1400) if platform.machine() == "aarch64" else (1500, 2600)
 
 
 def _load_package() -> str:
@@ -49,7 +46,18 @@ def _be_considerate() -> None:
         Path("/proc/self/oom_score_adj").write_text("1000", encoding="ascii")
 
 
-def free_memory() -> int | None:
+def needed_memory() -> tuple[int, int]:
+    """Free memory in MB that is needed at all, and for the faster settings.
+
+    Newer ARM processors (Apple Silicon, Raspberry Pi 5) compute with 16-bit
+    numbers, which takes half as much.
+    """
+    ncnn = importlib.import_module("ncnn")
+    half = platform.machine() == "aarch64" and ncnn.cpu_support_arm_asimdhp()
+    return (800, 1400) if half else (1500, 2600)
+
+
+def free_memory(limits: Path = Path("/sys/fs/cgroup")) -> int | None:
     """Memory in MB this process could still get, or None when it cannot be told."""
     free = []
     with contextlib.suppress(OSError, ValueError, StopIteration):
@@ -57,10 +65,13 @@ def free_memory() -> int | None:
         available = next(line for line in lines if line.startswith("MemAvailable:"))
         free.append(int(available.split()[1]) // 1024)
     with contextlib.suppress(OSError, ValueError):  # A container with a memory limit.
-        limits = Path("/sys/fs/cgroup")
         limit = int((limits / "memory.max").read_text(encoding="ascii"))
         used = int((limits / "memory.current").read_text(encoding="ascii"))
-        free.append((limit - used) // 1024**2)
+        # Linux counts files that it keeps in memory, and drops them when needed.
+        lines = (limits / "memory.stat").read_text(encoding="ascii").splitlines()
+        details = dict(line.split() for line in lines)
+        files = sum(int(details.get(key, 0)) for key in ("active_file", "inactive_file"))
+        free.append((limit - used + files) // 1024**2)
     return min(free, default=None)
 
 
@@ -74,27 +85,31 @@ def serve(package: str, models: Path) -> None:
     """Answer requests until the input closes."""
     engine_module = importlib.import_module(f"{package}.engine")
     images = importlib.import_module(f"{package}.images")
-    memory = free_memory()
-    if memory is not None and memory < MIN_MEMORY:
-        raise MemoryError(f"only {memory} MB of memory is free; about {MIN_MEMORY} MB is needed")
-    small = "small" in sys.argv or (memory is not None and memory < FAST_MEMORY)
+    memory, (least, enough) = free_memory(), needed_memory()
+    if memory is not None and memory < least:
+        raise MemoryError(f"only {memory} MB of memory is free; about {least} MB is needed")
+    small = "small" in sys.argv or (memory is not None and memory < enough)
     engine = engine_module.Engine(models, max(1, min(4, os.cpu_count() or 1)), small=small)
     _answer({"ready": True, "small": small})
     for line in sys.stdin:
         request = json.loads(line)
         started = time.monotonic()
+        photo, clip = request.get("photo"), request.get("clip")
         try:
             place = request.get("country"), request.get("region")
-            if request.get("test"):
-                result = engine.photo(images.blank())
-            elif clip := request.get("clip"):
+            if clip:
                 result = engine.clip(clip, request["ffmpeg"], request["frames"], *place)
+            elif photo:
+                image, whole = images.load(photo)
+                result = {**engine.photo(image, *place), "whole": whole}
             else:
-                result = engine.photo(images.load(request["photo"]), *place)
+                result = engine.photo(images.blank())
         except MemoryError:
             raise
         except Exception as err:  # One bad file must not end the process.
-            _answer({"id": request["id"], "error": f"{type(err).__name__}: {err}"})
+            # Where it is says more about its owner than about the problem.
+            text = str(err).replace(str(photo or clip), "the file")
+            _answer({"id": request["id"], "error": f"{type(err).__name__}: {text}"})
             continue
         result["seconds"] = round(time.monotonic() - started, 2)
         _answer({"id": request["id"], "result": result})
@@ -114,6 +129,10 @@ if __name__ == "__main__":
     try:
         _be_considerate()
         {"prepare": prepare, "serve": serve}[sys.argv[1]](_load_package(), Path(sys.argv[2]))
+    except MemoryError as err:
+        text = str(err) or "the memory of this computer ran out"
+        _answer({"fatal": text, "out_of_memory": True})
+        sys.exit(1)
     except Exception as err:
         _answer({"fatal": f"{type(err).__name__}: {err}"})
         sys.exit(1)

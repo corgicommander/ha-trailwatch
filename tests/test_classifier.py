@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from custom_components.tactacam_reveal.classifier import MediaClassifier, NotClassifiedError
@@ -41,6 +43,8 @@ BLANK = {"kind": "blank", "common_name": "blank", "score": 0.97, "taxonomy": {}}
         (animal("bird", genus="", cls="aves"), "bird"),
         (HUMAN, "human"),
         (BLANK, "falsepositives"),
+        ({**BLANK, "whole": False}, None),
+        ({**animal("white-tailed deer"), "whole": False}, "deer"),
         ({**BLANK, "score": 0.6}, None),
         ({**BLANK, "detections": [{"label": "animal", "confidence": 0.3}]}, None),
         ({"kind": "unknown", "common_name": "unknown", "score": 0.9}, None),
@@ -66,6 +70,58 @@ def test_local_decisions(hass, answer, category) -> None:
     assert (decided.category if decided else None) == category
 
 
+@pytest.mark.parametrize(
+    ("aliases", "name", "category"),
+    [
+        ("woodchuck=groundhog", "woodchuck", "groundhog"),
+        ("groundhog=whistle pig", "woodchuck", "woodchuck"),
+        ("white-tailed deer=whitetail", "white-tailed deer", "whitetail"),
+        ("puma=cougar", "puma", "cougar"),
+        ("", "puma", "mountain_lion"),
+        ("deer=mule_deer", "white-tailed deer", "mule_deer"),
+        ("human=neighbour", "human", "neighbour"),
+        ("black-and-white warbler=zebra bird", "black-and-white warbler", "zebra_bird"),
+        ("vehicle=none", "vehicle", "falsepositives"),
+    ],
+)
+def test_own_names(hass, aliases, name, category) -> None:
+    """The user's name wins, also over the built-in synonyms."""
+    names = classifier(hass, label_aliases=aliases)
+    answer = {**HUMAN, "common_name": name} if name in ("human", "vehicle") else animal(name)
+    answer["detections"] = [{"label": "human", "confidence": 0.9}] if name == "human" else []
+    assert names._decide_local(answer, "photo").category == category
+    if " " in name or "-" in name:
+        return
+    # The AI and a person typing the same name end up in the same folder.
+    answer = {"category": name, "confidence": "high"}
+    assert names._read_ai(answer, False).category == category
+
+
+def test_frames_named_by_the_server(hass) -> None:
+    """It leaves out what kind of animal it is, so only known names count."""
+    frames = [
+        {"kind": "animal", "common_name": name, "score": 0.95, "time": 1.0}
+        for name in ("coyote", "black-tailed jackrabbit", "cervidae family", "animal")
+    ]
+    answer = {**animal("white-tailed deer"), "frames": frames}
+    assert classifier(hass)._decide_local(answer, "clip").labels == ["coyote", "deer"]
+
+
+async def test_photo_that_did_not_arrive_completely(hass, picture) -> None:
+    """The animal can be in the part that is missing, so it is not called empty."""
+
+    async def answer(path, country, region):
+        return {**BLANK, "whole": False}
+
+    model = SimpleNamespace(ready=True, async_photo=answer)
+    names = MediaClassifier(hass, {"classifier": "built_in"}, model)
+    result = await names.async_classify(picture)
+    assert (result.category, result.reason) == (
+        "uncertain",
+        "The photo did not arrive completely.",
+    )
+
+
 def test_person_with_unnamed_animal(hass) -> None:
     """The server names only one subject: the AI is asked for the other one."""
     answer = {**HUMAN, "detections": [{"label": "animal", "confidence": 0.9}]}
@@ -79,6 +135,10 @@ def test_birds_belong_to_a_group(hass) -> None:
     assert (decided.labels, decided.groups) == (["robin"], {"robin": "bird"})
     decided = classifier(hass)._decide_local(animal("wild turkey", cls="aves"), "photo")
     assert (decided.labels, decided.groups) == (["turkey"], {})
+    answer = {"category": "blue jay-turkey-turkey vulture", "confidence": "high"}
+    decided = classifier(hass)._read_ai(answer, False)
+    assert decided.labels == ["blue_jay", "turkey", "vulture"]
+    assert decided.groups == {"blue_jay": "bird", "vulture": "bird"}
 
 
 @pytest.mark.parametrize(
@@ -180,3 +240,15 @@ async def test_references(hass, ai, picture, archive) -> None:
         for a in call["attachments"][1:]
     ] == [("winter.png", "image/png"), ("autumn.jpg", "image/jpeg")]
     assert "not a turtle" in call["instructions"]
+
+
+async def test_references_by_date(hass, ai, picture, archive) -> None:
+    """The first sync writes the newest photo first, so file times are no help."""
+    names = [archived(photo("CAM1", ago(days=days), days)) for days in (2, 30, 90)]
+    (archive / "Back_Field" / "reference").mkdir()
+    for name in names:
+        (archive / "Back_Field" / "reference" / name).write_bytes(JPEG)
+    await classifier(hass, **BOTH).async_classify(picture)
+    [call] = ai.calls
+    sent = [a["media_content_id"].rsplit("/", 1)[-1] for a in call["attachments"][1:]]
+    assert sent == names[:2]

@@ -196,6 +196,8 @@ async def test_clip_without_photo(hass, setup, reveal, archive, known, freezer, 
     clip = video("CAM1", ago(minutes=0), 7)
     reveal.videos = [clip]
     await pass_time(hass, freezer, 5)
+    assert clip["videoId"] not in "".join(files(archive))  # Its photo may still come.
+    await pass_time(hass, freezer, 5)
     found = files(archive)
     assert f"Back_Field/falsepositives/{archived(other)}" in found
     [photo] = [f for f in found if f.endswith("_photo.jpg") and clip["videoId"] in f]
@@ -204,7 +206,19 @@ async def test_clip_without_photo(hass, setup, reveal, archive, known, freezer, 
     assert photo.replace("_photo.jpg", "_video.mp4") in found
 
 
-async def test_adding_the_integration_again(hass, setup, reveal, archive, server):
+async def test_empty_clip_says_nothing_about_its_photo(hass, setup, reveal, archive, server):
+    """Earlier photos wait for 'Sort now'; the deer may just have left before the clip."""
+    server.clip(subject("blank", "blank"))
+    item, other = reveal.add("CAM1", ago(days=3), 7), reveal.add("CAM1", ago(days=2), 8)
+    reveal.videos = [video("CAM1", ago(days=3), 7)]
+    await setup(SERVER)
+    assert files(archive) == sorted(
+        f"Back_Field/{name}"
+        for name in (archived(item), archived(item, "_video.mp4"), archived(other))
+    )
+
+
+async def test_adding_the_integration_again(hass, setup, reveal, archive, server, freezer):
     """Known clips are not stored twice."""
     server.photo(subject())
     server.clip(subject())
@@ -212,12 +226,14 @@ async def test_adding_the_integration_again(hass, setup, reveal, archive, server
     alone = video("CAM2", ago(days=30), 3)
     reveal.videos = [video("CAM1", ago(minutes=5), 7), alone]
     entry = await setup(SERVER)
+    await pass_time(hass, freezer, 5)
     before = files(archive)
     assert len(before) == 4
     assert await hass.config_entries.async_remove(entry.entry_id)
     await hass.async_block_till_done()
     reveal.downloads.clear()
     await setup(SERVER)
+    await pass_time(hass, freezer, 5)
     assert files(archive) == before
     # Only the clip that came long after its photo has to be compared.
     assert [url for url in reveal.downloads if "SYFW00007" not in url] == []
@@ -225,7 +241,8 @@ async def test_adding_the_integration_again(hass, setup, reveal, archive, server
 
 
 async def test_clips_left_behind_by_older_versions(hass, setup, reveal, archive, known, server):
-    """They are put next to their photo and looked at once."""
+    """They are put next to their photo. One without a photo is looked at once; the
+    label of a photo may be from its owner and stays."""
     known()
     server.clip(subject(name="coyote", genus="canis"))
     sorted_photo, loose_photo = (photo("CAM1", ago(days=n), n) for n in (3, 4))
@@ -240,8 +257,8 @@ async def test_clips_left_behind_by_older_versions(hass, setup, reveal, archive,
         (archive / "Back_Field" / path).write_bytes(b"content")
     await setup(SERVER, entry_id="entry")
     folders = {path.rsplit("/", 1)[1]: path.split("/")[1:-1] for path in files(archive)}
-    assert folders[archived(sorted_photo)] == ["coyote-deer"]
-    assert folders[archived(sorted_photo, "_video.mp4")] == ["coyote-deer"]
+    assert folders[archived(sorted_photo)] == ["deer"]
+    assert folders[archived(sorted_photo, "_video.mp4")] == ["deer"]
     assert folders[archived(loose_photo, "_video.mp4")] == []  # Sorted with its photo later.
     assert folders["alone_video.mp4"] == ["coyote"]
 
@@ -309,9 +326,10 @@ async def test_server_offline_at_start(
     old = video("CAM1", ago(days=3), 5)
     reveal.videos = [old]
     entry = await setup({**SERVER, **AI}, entry_id="entry")
+    await pass_time(hass, freezer, 5)
     before = files(archive)
     assert await hass.config_entries.async_reload(entry.entry_id)
-    await hass.async_block_till_done(wait_background_tasks=True)
+    await pass_time(hass, freezer, 5)
     assert files(archive) == before
     assert len(reveal.downloads) == 1
 
@@ -438,6 +456,37 @@ async def test_alert_shows_what_the_clip_saw(
     link = second["image_url"].split("8123")[-1]
     answer = await (await hass_client_no_auth()).get(link)
     assert Image.open(io.BytesIO(await answer.read())).size == (1280, 720)
+
+
+async def test_message_when_the_video_is_there(
+    hass, setup, reveal, archive, known, freezer, server
+):
+    """Only for a video that somebody asked for; it opens the photo page."""
+    known()
+    server.photo(subject())
+    server.clip(subject())
+    entry = await setup({**SERVER, **AUTO}, entry_id="entry")
+    pushes = []
+
+    async def push(title, message, relative, **data):
+        pushes.append((title, message, relative))
+
+    entry.runtime_data.alerts._async_push = push
+    items = [reveal.add("CAM1", ago(minutes=5 - n), n) for n in (1, 2)]
+    await pass_time(hass, freezer, 5)
+    pushes.clear()
+    videos = entry.runtime_data.videos
+    place = f"Back_Field/deer/{archived(items[1])}"
+    reveal.videos = [video("CAM1", ago(minutes=0), 1)]  # Requested by itself.
+    await pass_time(hass, freezer)
+    assert pushes == []
+    videos.async_request(
+        {"photo_id": items[1]["photoId"], "camera_id": "CAM1", "relative": place}, by_hand=True
+    )
+    await hass.async_block_till_done(wait_background_tasks=True)
+    reveal.videos.insert(0, video("CAM1", ago(minutes=0), 2))
+    await pass_time(hass, freezer)
+    assert pushes == [("Back Field", "The video you asked for is here.", place)]
 
 
 async def test_reference_photo_stays(hass, setup, reveal, archive, known, freezer, server):

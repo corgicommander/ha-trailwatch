@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 from typing import NamedTuple
 
@@ -27,8 +29,9 @@ CLASSIFIER = Download(
 )
 DOWNLOADS = (DETECTOR, CLASSIFIER)
 
-# Disk space while setting up, and what is kept.
-WORK_BYTES = 1_100_000_000
+# Disk space while setting up (at most 1.12 GB, and a reserve for everything else
+# on this disk), and what is kept.
+WORK_BYTES = 1_400_000_000
 KEEP_BYTES = 400_000_000
 
 DETECTOR_BIN = "detector.bin"
@@ -36,11 +39,32 @@ CLASSIFIER_BIN = "classifier.bin"
 LABELS = "labels.txt"
 TAXONOMY = "taxonomy.txt"
 GEOFENCE = "geofence.json"
-# Written last, when everything else is in place.
+MODEL_FILES = (DETECTOR_BIN, CLASSIFIER_BIN, LABELS, TAXONOMY, GEOFENCE)
+# Written last, when everything else is in place, with the checksums of all that.
 READY = "ready-1"
 
 
 def is_ready(folder: Path) -> bool:
     """Whether the converted models are in place."""
-    names = (DETECTOR_BIN, CLASSIFIER_BIN, LABELS, TAXONOMY, GEOFENCE, READY)
-    return all((folder / name).is_file() for name in names)
+    return all((folder / name).is_file() for name in (*MODEL_FILES, READY))
+
+
+def checksum(path: Path) -> str:
+    """The SHA-256 of a file."""
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def discard_damaged(folder: Path) -> bool:
+    """Have the models made again if a file is not what it was. Returns whether so."""
+    ready = folder / READY
+    if not ready.is_file():
+        return False
+    try:
+        checksums = json.loads(ready.read_text(encoding="utf-8"))
+        if all(checksum(folder / name) == checksums[name] for name in MODEL_FILES):
+            return False
+    except (OSError, ValueError, KeyError, TypeError):
+        pass  # The list itself is damaged, or a file is missing.
+    ready.unlink()
+    return True

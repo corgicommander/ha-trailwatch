@@ -2,24 +2,40 @@
 
 from __future__ import annotations
 
-from typing import BinaryIO
-
 import numpy as np
 from PIL import Image, ImageFile, ImageOps
 
-# A photo that was cut off while it was sent over the cell network still counts.
-ImageFile.LOAD_TRUNCATED_IMAGES = True
-
 
 def blank() -> np.ndarray:
-    """A photo of nothing, as large as those of the cameras."""
-    return np.full((1080, 1920, 3), 114, np.uint8)
+    """A photo of nothing, in the shape that needs the most memory."""
+    return np.full((1440, 1920, 3), 114, np.uint8)
 
 
-def load(source: str | BinaryIO) -> np.ndarray:
-    """An upright RGB image as a height x width x 3 array."""
-    with Image.open(source) as image:
-        return np.asarray(ImageOps.exif_transpose(image.convert("RGB")))
+def load(source: str) -> tuple[np.ndarray, bool]:
+    """An upright RGB image as a height x width x 3 array, and whether it is whole.
+
+    A photo that was cut off while it was sent over the cell network still counts.
+    Pillow fills what is missing with grey. That grey tells it from the photos of
+    cameras that only leave out the end marker.
+    """
+    try:
+        return _load(source)[0], True
+    except OSError:
+        ImageFile.LOAD_TRUNCATED_IMAGES = True
+        try:
+            image, ends_grey = _load(source)
+            return image, not ends_grey
+        finally:
+            ImageFile.LOAD_TRUNCATED_IMAGES = False
+
+
+def _load(source: str) -> tuple[np.ndarray, bool]:
+    with Image.open(source) as file:
+        image = file.convert("RGB")
+    width, height = image.size
+    corner = image.crop((max(width - 8, 0), max(height - 8, 0), width, height))
+    ends_grey = all(126 <= low <= high <= 130 for low, high in corner.getextrema())
+    return np.asarray(ImageOps.exif_transpose(image)), ends_grey
 
 
 def resize(image: np.ndarray, width: int, height: int) -> np.ndarray:

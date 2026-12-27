@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from functools import partial
 import hashlib
 from pathlib import Path
+import shutil
 from typing import Any
 
 import voluptuous as vol
@@ -68,6 +70,7 @@ CLASSIFY_ARCHIVE_SCHEMA = vol.Schema(
         vol.Optional("since"): cv.date,
         vol.Optional("until"): cv.date,
         vol.Optional("include_sorted", default=False): cv.boolean,
+        vol.Optional("include_by_hand", default=False): cv.boolean,
     }
 )
 
@@ -97,7 +100,7 @@ async def _async_register_frontend(hass: HomeAssistant) -> None:
     add_extra_js_url(hass, f"{url}/tactacam-review-card.js")
     await async_register_panels(hass, url)
     async_register_websocket(hass)
-    gallery.async_register(hass)
+    await gallery.async_register(hass)
 
 
 async def _async_find(hass: HomeAssistant, call: ServiceCall) -> tuple[RevealCoordinator, str]:
@@ -193,6 +196,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                     str(call.data["since"]) if "since" in call.data else None,
                     str(call.data["until"]) if "until" in call.data else None,
                     call.data["include_sorted"],
+                    call.data["include_by_hand"],
                 )
             except RuntimeError as err:
                 raise ServiceValidationError(str(err)) from err
@@ -249,6 +253,11 @@ async def async_remove_entry(hass: HomeAssistant, entry: RevealConfigEntry) -> N
     """Delete what was stored about an account. Photos stay where they are."""
     api = RevealApi(hass, entry.data[CONF_USERNAME], entry.data[CONF_PASSWORD])
     await RevealCoordinator(hass, api, entry).async_remove_stores()
+    if not hass.config_entries.async_entries(DOMAIN):
+        await gallery.async_remove(hass)
+        # The model and small pictures. It is not shown anywhere, so nobody would find it.
+        cache = hass.config.cache_path(DOMAIN)
+        await hass.async_add_executor_job(partial(shutil.rmtree, cache, ignore_errors=True))
     ir.async_delete_issue(hass, DOMAIN, ISSUE_COPIES)
 
 
@@ -256,5 +265,7 @@ async def async_remove_config_entry_device(
     hass: HomeAssistant, entry: RevealConfigEntry, device: DeviceEntry
 ) -> bool:
     """Allow deleting the device of a camera the account no longer has."""
-    present = {*(entry.runtime_data.data or {}), entry.entry_id}
+    if (coordinator := getattr(entry, "runtime_data", None)) is None:
+        return False  # Reveal cannot be reached, so nobody knows which cameras there are.
+    present = {*(coordinator.data or {}), entry.entry_id}
     return not any(domain == DOMAIN and key in present for domain, key in device.identifiers)

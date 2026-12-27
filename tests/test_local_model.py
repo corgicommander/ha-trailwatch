@@ -242,15 +242,115 @@ async def test_too_little_memory(hass, web) -> None:
     await model.async_release("entry")
 
 
+async def test_notice_when_only_real_photos_fail(hass, model) -> None:
+    """Its own test passes every time, so only a real photo can show that it works."""
+    issues = ir.async_get(hass)
+    for number, name in enumerate(("crash1", "crash1", "crash1", "crash2"), 1):
+        assert issues.async_get_issue("tactacam_reveal", "built_in_model_failed") is None
+        with pytest.raises(ModelError):
+            await model.async_photo(Path(f"{name}.jpg"), None, None)
+        # Always soon, because other photos may be waiting.
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=3 * number))
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert model.ready
+    assert issues.async_get_issue("tactacam_reveal", "built_in_model_failed") is not None
+    await model.async_photo(Path("good.jpg"), None, None)
+    assert issues.async_get_issue("tactacam_reveal", "built_in_model_failed") is None
+
+
+async def test_damaged_model_file(hass, model, web) -> None:
+    """It is noticed when the model cannot be loaded, and everything is made again."""
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=3))
+    await hass.async_block_till_done(wait_background_tasks=True)
+    (model.folder / "prepared").unlink()
+    (model.folder / DETECTOR_BIN).write_bytes(b"damaged")
+    with pytest.raises(ModelError, match="Unable to load"):
+        await model.async_photo(Path("good.jpg"), None, None)
+    for minutes in (3, 6):
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=minutes))
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert model.ready
+    assert (model.folder / "prepared").exists()
+
+
+async def test_no_space_while_downloading(hass, web) -> None:
+    """What was downloaded so far must not keep the disk full."""
+    model = LocalModel(hass)
+    full = OSError(28, "No space left on device")
+    with patch.object(LocalModel, "_async_fetch", side_effect=full):
+        model.async_use("entry")
+        await model._setup
+    assert "No space left" in model.error
+    assert not model.folder.exists()
+    await model.async_release("entry")
+
+
+async def test_error_while_resuming(hass, aioclient_mock) -> None:
+    """A busy server is no reason to throw away what is there."""
+    model = LocalModel(hass)
+    model.folder.mkdir(parents=True)
+    part = model.folder / "detector.pt.part"
+    part.write_bytes(b"123")
+    aioclient_mock.get("https://files.example/detector", status=503)
+    model.async_use("entry")
+    await model._setup
+    assert model.failed
+    assert part.read_bytes() == b"123"
+    await model.async_release("entry")
+
+
+async def test_reload_during_the_set_up(hass, web) -> None:
+    """The next start does not take the cancelled one for its own."""
+    model = LocalModel(hass)
+    model.async_use("entry")
+    await asyncio.sleep(0)
+    await model.async_release("entry")
+    model.async_use("entry")
+    await model._setup
+    assert model.ready
+    await model.async_release("entry")
+
+
+async def test_stopped_in_the_middle_of_a_photo(hass, model) -> None:
+    """That has nothing to do with memory."""
+    task = hass.async_create_task(model.async_photo(Path("slow.jpg"), None, None))
+    await asyncio.sleep(0.3)
+    with patch(f"{MODULE}.asyncio.timeout", lambda seconds: asyncio.Timeout(0)):
+        await model.async_release("entry")
+    with pytest.raises(ModelError, match="stopped"):
+        await task
+    assert not model._save_memory
+
+
 async def test_disk_is_full(hass, web) -> None:
     """Checked before anything is downloaded."""
     model = LocalModel(hass)
+    model.folder.mkdir(parents=True)
+    (model.folder / "detector.pt.part").write_bytes(b"123")
     with patch(f"{MODULE}.WORK_BYTES", 10**18):
         model.async_use("entry")
         await model._setup
     assert "disk space" in model.error
     assert web.mock_calls == []
+    assert not model.folder.exists()  # What was there would only make it worse.
     await model.async_release("entry")
+
+
+async def test_planned_retry_that_nobody_needs(hass, web) -> None:
+    """Two accounts: one begins again before the time has come, then both stop."""
+    model = LocalModel(hass)
+    model.folder.mkdir(parents=True)
+    (model.folder / "no_start").touch()
+    model.async_use("one")
+    await model._setup
+    model.async_use("two")
+    await model._setup
+    for name in ("one", "two"):
+        await model.async_release(name)
+    setup = model._setup
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(hours=7))
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert model._setup is setup
 
 
 async def test_photos_wait_for_the_model(hass, setup, reveal, archive, known, web) -> None:
@@ -268,7 +368,19 @@ async def test_photos_wait_for_the_model(hass, setup, reveal, archive, known, we
         await hass.async_block_till_done(wait_background_tasks=True)
     assert files(archive) == [f"Back_Field/deer/{archived(item)}"]
     assert hass.states.get("sensor.tactacam_reveal_built_in_model").state == "ready"
-    assert await hass.config_entries.async_unload(entry.entry_id)
+    hass.config_entries.async_update_entry(entry, options={"classifier": "none"})
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert hass.states.get("sensor.tactacam_reveal_built_in_model") is None
+    # Nobody would find the files of the model, so they go in the next night.
+    folder = local_model.model_folder(hass)
+    assert folder.is_dir()
+    await entry.runtime_data._async_daily_cleanup()
+    assert not folder.exists()
+    (folder.parent / "thumbnails").mkdir(exist_ok=True)
+    assert await hass.config_entries.async_remove(entry.entry_id)
+    await hass.async_block_till_done()
+    assert not folder.parent.exists()
 
 
 async def test_ai_helps_out(hass, setup, reveal, archive, known, ai, fake_worker) -> None:

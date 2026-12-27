@@ -50,10 +50,16 @@ def country_code(text: str | None) -> str | None:
     return _ALPHA_3.get(code)
 
 
+def short_country_code(text: str | None) -> str | None:
+    """The two-letter code, which Home Assistant uses."""
+    code = country_code(text)
+    return next((short for short, long in _ALPHA_3.items() if long == code), None)
+
+
 def region_code(text: str | None) -> str | None:
     """The two-letter code of a region: "tx", "US-TX" and "Texas" are all "TX"."""
     name = (text or "").strip()
     if code := _STATES.get(name.lower()):
         return code
     code = name.upper().rsplit("-", 1)[-1]
-    return code if len(code) == 2 and code.isalpha() else None
+    return code if code in _STATES.values() else None

@@ -24,8 +24,10 @@ const VIDEO_STATES = {
 };
 
 /**
- * Events: "viewer-close", "viewer-moved" (the photo got another label) and
- * "viewer-all" (show all photos).
+ * Attributes: "page" (it is a page of its own) and "large" (opened only to see
+ * the photo better).
+ * Events: "viewer-close", "viewer-moved" (the photo got another label),
+ * "viewer-video" (its video has arrived) and "viewer-all" (show all photos).
  */
 class TrailwatchViewer extends HTMLElement {
   connectedCallback() {
@@ -99,7 +101,7 @@ class TrailwatchViewer extends HTMLElement {
       <div class="sheet" data-part="sheet" hidden><div class="sheet-head">
         <b>What is in it?</b><button class="round" data-act="label2" aria-label="Close">${icon("close")}</button>
         </div><div data-part="picker"></div></div>`;
-    this._picker = new LabelPicker(this._part("picker"), (label, done) => this._sort(label, done));
+    this._picker = new LabelPicker(this._part("picker"), (label) => this._sort(label));
     const acts = {
       close: () => this._emit("viewer-close"),
       all: () => this._emit("viewer-all"),
@@ -112,7 +114,10 @@ class TrailwatchViewer extends HTMLElement {
       label2: () => this._toggleSheet(false),
     };
     this._root.querySelectorAll("[data-act]").forEach((button) => {
-      button.addEventListener("click", () => acts[button.dataset.act]());
+      button.addEventListener("click", async () => {
+        await acts[button.dataset.act]();
+        this._keepFocus();
+      });
     });
     this._act("all").hidden = !this.hasAttribute("page");
     this._part("photo").addEventListener("load", () => this._message(""));
@@ -120,6 +125,13 @@ class TrailwatchViewer extends HTMLElement {
     this._setUpTouch();
     this.tabIndex = -1;
     this.addEventListener("keydown", (ev) => this._onKey(ev));
+  }
+
+  /** A button that was hidden or disabled loses the focus, and with it the keys. */
+  _keepFocus() {
+    const button = this._root.activeElement;
+    const usable = button && !button.disabled && button.getClientRects().length;
+    if (!usable) this.focus({ preventScroll: true });
   }
 
   _emit(name, detail = {}) {
@@ -142,8 +154,11 @@ class TrailwatchViewer extends HTMLElement {
     this._stopVideo();
     this._zoom(false);
     this._toggleSheet(false);
+    this._picker.clear();
     this._note("");
     this._place();
+    // These buttons are hidden until it is known what can be done.
+    if (this._root.activeElement?.closest("footer, .sheet")) this.focus({ preventScroll: true });
     this._part("actions").classList.add("empty");
     const item = this._items[index];
     // The small picture is there at once and makes the wait for the big one short.
@@ -167,14 +182,17 @@ class TrailwatchViewer extends HTMLElement {
   _title(photo) {
     setText(this._part("title"), photo.category);
     const camera = photo.camera_name || photo.camera.replaceAll("_", " ");
-    setText(this._part("when"), [camera, whenText(this._hass, photo.taken)].filter(Boolean).join(" · "));
+    setText(this._part("when"), [whenText(this._hass, photo.taken), camera].filter(Boolean).join(" · "));
   }
 
   async _load() {
     const index = this._index;
+    const ready = this._ready;
+    this._ready = null;
     let photo;
     try {
-      photo = await this._command("photo");
+      const usable = ready?.item === this._items[index] && Date.now() - ready.at < 60000;
+      photo = (usable && (await ready.photo)) || (await this._command("photo"));
     } catch (err) {
       if (index !== this._index) return;
       this._failed = true;
@@ -193,11 +211,18 @@ class TrailwatchViewer extends HTMLElement {
     }
     if (first && !photo.photo_url && photo.video_url) this._play();
     this._update();
-    if (first && photo.folder === "uncertain" && photo.can_edit) this._toggleSheet(true);
+    // Ready to be answered, unless that would leave no room for the photo.
+    const ask = first && photo.folder === "uncertain" && photo.can_edit;
+    if (ask && !this.hasAttribute("large") && this.clientHeight > 600) this._toggleSheet(true);
   }
 
   _update() {
     const p = this._photo;
+    const item = this._items[this._index];
+    if (p.video_url && item.video === false) {
+      item.video = true;
+      this._emit("viewer-video", { index: this._index });
+    }
     const video = this._act("video");
     const state = p.video_url
       ? this._video
@@ -229,25 +254,27 @@ class TrailwatchViewer extends HTMLElement {
       this._title(photo);
       this._update();
       if (photo.video_url) this._note("The video is here.");
-      else if (this._asked && photo.video_message) this._note(photo.video_message);
+      // Until then the note already says that it is on its way.
+      else if (this._asked && photo.video !== "requested") this._note(photo.video_message);
     } catch {
       // The next attempt comes by itself.
     }
   }
 
-  async _preload(index) {
+  /** The next photo is there before the swipe. Its link has to be used then, too: to
+      the browser, another one is another photo. */
+  _preload(index) {
     const item = this._items[index];
     if (!item) return;
-    try {
-      const photo = await this._hass.callWS({
-        type: `${PLATFORM}/photo`,
-        camera: item.camera,
-        file: item.file,
-      });
-      if (photo.photo_url) new Image().src = photo.photo_url;
-    } catch {
-      // It is loaded, or explained, when it is opened.
-    }
+    const { camera, file } = item;
+    const photo = this._hass.callWS({ type: `${PLATFORM}/photo`, camera, file }).then(
+      (answer) => {
+        if (answer.photo_url) new Image().src = answer.photo_url;
+        return answer;
+      },
+      () => null, // It is loaded, or explained, when it is opened.
+    );
+    this._ready = { item, photo, at: Date.now() };
   }
 
   async _onPhotoError() {
@@ -259,6 +286,7 @@ class TrailwatchViewer extends HTMLElement {
     // The link may be too old, or the photo was moved: ask again once.
     this._retried = this._index;
     this._photo = null;
+    this._ready = null;
     await this._load();
   }
 
@@ -279,11 +307,13 @@ class TrailwatchViewer extends HTMLElement {
       this._play();
     } else {
       const button = this._act("video");
+      const index = this._index;
       button.disabled = true;
       setText(button.querySelector("[data-text]"), "Asking…");
       this._asked = true;
       try {
         const { video, message } = await this._command("request_video");
+        if (index !== this._index) return; // It is about another photo by now.
         this._photo.video = video;
         const next = {
           requested: "The camera was asked for the video. It usually takes a few minutes and then shows up here.",
@@ -291,47 +321,76 @@ class TrailwatchViewer extends HTMLElement {
         }[video];
         this._note(video === "requested" ? next : message || next);
       } catch (err) {
+        if (index !== this._index) return;
         this._note(messageOf(err));
       }
     }
     this._update();
   }
 
-  _play() {
+  _play(again = false) {
+    this._stopVideo();
     this._zoom(false);
     this._video = document.createElement("video");
+    this._video.addEventListener("error", () => this._onVideoError(again));
     Object.assign(this._video, { src: this._photo.video_url, controls: true, autoplay: true });
     this._video.setAttribute("playsinline", "");
     if (this._photo.photo_url) this._video.poster = this._photo.photo_url;
     this._part("pan").after(this._video);
+    this.toggleAttribute("playing", true);
     this._message("");
+  }
+
+  /** The link may be from before a restart: ask for a new one once. */
+  async _onVideoError(again) {
+    const index = this._index;
+    if (!this._video) return;
+    if (!again) {
+      const photo = await this._command("photo").catch(() => null);
+      if (index !== this._index || !this._video) return;
+      if (photo?.video_url) {
+        this._photo = photo;
+        this._play(true);
+        return;
+      }
+    }
+    this._note("The video could not be played.");
   }
 
   _stopVideo() {
     this._video?.remove();
     this._video = null;
+    this.toggleAttribute("playing", false);
   }
 
+  /** Goes on with this photo when another one is looked at meanwhile. */
   async _save(kind) {
+    const index = this._index;
+    const photo = this._photo;
+    const { camera, file } = this._items[index];
+    if (this._saving || !photo) return;
+    this._saving = true;
     const button = this._act(kind === "video" ? "saveVideo" : "save");
-    if (button.disabled) return;
     button.disabled = true;
-    if (kind === "video") this._note("Getting the video ready…");
-    const name = `${this._photo.download_name}${kind === "video" ? ".mp4" : ".jpg"}`;
+    const note = (text) => index === this._index && this._note(text);
+    if (kind === "video") note("Getting the video ready…");
+    const name = `${photo.download_name}${kind === "video" ? ".mp4" : ".jpg"}`;
     try {
-      let file;
+      let content;
       try {
-        file = await fetchFile(this._photo[`${kind}_url`], name);
+        content = await fetchFile(photo[`${kind}_url`], name);
       } catch {
-        this._photo = await this._command("photo"); // The link was too old.
-        file = await fetchFile(this._photo[`${kind}_url`], name);
+        // The link was too old.
+        const fresh = await this._hass.callWS({ type: `${PLATFORM}/photo`, camera, file });
+        content = await fetchFile(fresh[`${kind}_url`], name);
       }
-      this._note("");
-      await shareOrSave([file], this._photo.download_name);
+      note("");
+      await shareOrSave(content, photo.download_name);
     } catch (err) {
-      this._note(messageOf(err));
+      note(messageOf(err));
     }
     button.disabled = false;
+    this._saving = false;
   }
 
   _toggleSheet(open = this._part("sheet").hidden) {
@@ -339,17 +398,18 @@ class TrailwatchViewer extends HTMLElement {
     this._act("label").classList.toggle("on", open);
   }
 
-  async _sort(label, done) {
+  async _sort(label) {
     if (this._busy || !this._photo) return;
     this._busy = true;
     const index = this._index;
     try {
       const result = await this._command("sort", { label });
-      done?.();
       this._items[index].category = result.category;
       this._emit("viewer-moved", { index, ...result });
       if (index === this._index) {
+        this._picker.clear();
         this._toggleSheet(false);
+        this._keepFocus();
         await this._load();
         this._note(`Saved as ${result.category}.`);
       }
@@ -364,6 +424,7 @@ class TrailwatchViewer extends HTMLElement {
   _zoom(large, x = 0.5, y = 0.5) {
     const pan = this._part("pan");
     pan.classList.toggle("large", large);
+    this.toggleAttribute("zoomed", large);
     this._large = large;
     if (!large) return;
     const image = this._part("photo");
@@ -374,16 +435,40 @@ class TrailwatchViewer extends HTMLElement {
   _setUpTouch() {
     const pan = this._part("pan");
     const image = this._part("photo");
+    const share = (x, y) => {
+      const box = image.getBoundingClientRect();
+      return [(x - box.left) / box.width, (y - box.top) / box.height];
+    };
+    // Two fingers: apart is larger, together is smaller.
+    const fingers = new Map();
+    let spread = 0;
+    const apart = ([a, b]) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+    const middle = ([a, b]) => [(a.clientX + b.clientX) / 2, (a.clientY + b.clientY) / 2];
     let start = null;
     pan.addEventListener("pointerdown", (ev) => {
+      if (ev.isPrimary) fingers.clear();
+      fingers.set(ev.pointerId, ev);
       start = ev.isPrimary ? { x: ev.clientX, y: ev.clientY, type: ev.pointerType } : null;
+      image.style.transform = "";
+      spread = fingers.size === 2 ? apart([...fingers.values()]) : 0;
     });
     pan.addEventListener("pointermove", (ev) => {
+      if (spread && fingers.has(ev.pointerId)) {
+        fingers.set(ev.pointerId, ev);
+        const both = [...fingers.values()];
+        const change = apart(both) / spread;
+        if (this._photo && (this._large ? change < 0.8 : change > 1.2)) {
+          this._zoom(!this._large, ...share(...middle(both)));
+          spread = 0;
+        }
+        return;
+      }
       if (!start || this._large || start.type === "mouse") return;
       const dx = ev.clientX - start.x;
       if (Math.abs(dx) > 8) image.style.transform = `translateX(${dx}px)`;
     });
     const end = (ev) => {
+      fingers.delete(ev.pointerId);
       if (!start) return;
       const dx = ev.clientX - start.x;
       const dy = ev.clientY - start.y;
@@ -395,12 +480,7 @@ class TrailwatchViewer extends HTMLElement {
       if (swiped && !this._large) {
         this._go(this._index + (dx < 0 ? 1 : -1));
       } else if (tapped && this._photo) {
-        const box = image.getBoundingClientRect();
-        this._zoom(
-          !this._large,
-          (ev.clientX - box.left) / box.width,
-          (ev.clientY - box.top) / box.height,
-        );
+        this._zoom(!this._large, ...share(ev.clientX, ev.clientY));
       }
     };
     pan.addEventListener("pointerup", end);
@@ -413,7 +493,11 @@ class TrailwatchViewer extends HTMLElement {
     const action = {
       ArrowLeft: () => !inVideo && this._go(this._index - 1),
       ArrowRight: () => !inVideo && this._go(this._index + 1),
-      Escape: () => (this._large ? this._zoom(false) : this._emit("viewer-close")),
+      Escape: () => {
+        if (this._large) this._zoom(false);
+        else if (!this._part("sheet").hidden) this._toggleSheet(false);
+        else this._emit("viewer-close");
+      },
     }[ev.key];
     // Home Assistant has shortcuts of its own on single letters.
     ev.stopPropagation();
@@ -429,8 +513,9 @@ const STYLE = `
     --tw-soft: rgba(255, 255, 255, 0.7); display: flex; flex-direction: column; height: 100%;
     background: #0c0d0c; color: #fff; color-scheme: dark; outline: none; position: relative;
     font-family: var(--ha-font-family-body, Roboto, system-ui, sans-serif); overflow: hidden; }
-  header { display: flex; align-items: center; gap: 4px; padding: 6px 16px 6px 6px; min-height: 56px;
-    box-sizing: border-box; }
+  header { display: flex; align-items: center; gap: 4px; min-height: calc(56px + var(--tw-top));
+    box-sizing: border-box; padding: calc(6px + var(--tw-top)) calc(16px + var(--tw-right)) 6px
+      calc(6px + var(--tw-left)); }
   .what { flex: 1; min-width: 0; line-height: 1.3; }
   .title { font-size: 18px; font-weight: 500; }
   .title, .what .soft { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -444,7 +529,7 @@ const STYLE = `
     user-select: none; -webkit-user-select: none; -webkit-touch-callout: default; }
   .pan img:not([src]) { visibility: hidden; }
   .pan img.preview { filter: blur(6px); }
-  .pan.large { overflow: auto; touch-action: auto; }
+  .pan.large { overflow: auto; touch-action: pan-x pan-y; }
   .pan.large img { width: max(1280px, 200vw); height: auto; object-fit: fill; cursor: zoom-out;
     flex: none; }
   video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
@@ -455,20 +540,36 @@ const STYLE = `
   .side { position: absolute; top: 50%; margin-top: -22px; background: rgba(0, 0, 0, 0.5); }
   .left { left: 12px; }
   .right { right: 12px; }
-  /* Fingers swipe. */
-  @media (pointer: coarse) { .side { display: none; } }
+  /* Fingers swipe, but not over the controls of a video. */
+  @media (pointer: coarse) { :host(:not([playing])) .side { display: none; } }
   .note { min-height: 20px; padding: 6px 16px; text-align: center; font-size: 14px;
     color: var(--tw-soft); }
-  footer { display: flex; justify-content: center; gap: 4px; padding: 0 8px
-    max(8px, env(safe-area-inset-bottom)); }
+  footer { display: flex; justify-content: center; gap: 4px; padding: 0 calc(8px + var(--tw-right))
+    max(8px, var(--tw-bottom)) calc(8px + var(--tw-left)); }
   /* What can be done is only known with the photo. */
   footer.empty .action:not([data-act="all"]) { visibility: hidden; }
   .action { flex: 1; max-width: 120px; min-width: 0; min-height: 60px; padding: 8px 2px; border: none;
     border-radius: 12px; background: none; font-size: 13px; display: flex; flex-direction: column;
     align-items: center; justify-content: center; gap: 4px; line-height: 1.2; }
   .action:hover:not(:disabled), .action.on { background: rgba(255, 255, 255, 0.12); }
-  .sheet { border-top: 1px solid var(--tw-line); background: #191b19; padding: 8px 16px
-    max(16px, env(safe-area-inset-bottom)); max-height: 45%; overflow: auto; }
+  .sheet { border-top: 1px solid var(--tw-line); background: #191b19; max-height: 45%;
+    overflow: auto; padding: 8px calc(16px + var(--tw-right)) max(16px, var(--tw-bottom))
+      calc(16px + var(--tw-left)); }
+  /* A phone held sideways: over the photo instead of squeezing it. Zoomed in, there
+     is only the photo; a video keeps its controls clear. */
+  @media (max-height: 500px) {
+    .sheet { position: absolute; inset: auto 0 0 0; max-height: 75%; }
+    :host(:not([playing])) :is(header, .note, footer) { position: absolute; left: 0; right: 0;
+      z-index: 1; }
+    :host(:not([playing])) header { top: 0;
+      background: linear-gradient(rgba(0, 0, 0, 0.7), transparent); }
+    :host(:not([playing])) footer { bottom: 0;
+      background: linear-gradient(transparent, rgba(0, 0, 0, 0.7)); }
+    :host(:not([playing])) .note { bottom: calc(60px + max(8px, var(--tw-bottom)));
+      text-shadow: 0 0 4px #000; }
+    :host([zoomed]) :is(header, .note, footer) { display: none; }
+    .sheet { z-index: 2; }
+  }
   .sheet-head { display: flex; align-items: center; justify-content: space-between; }
   .sheet > div { max-width: 900px; margin: 0 auto; }
 `;

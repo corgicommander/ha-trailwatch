@@ -14,6 +14,7 @@ from collections import deque
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from enum import StrEnum
+import errno
 from http import HTTPStatus
 import json
 import logging
@@ -23,6 +24,7 @@ import shutil
 import signal
 import sys
 from typing import Any
+from weakref import WeakSet
 
 from aiohttp import ClientError, ClientTimeout
 
@@ -40,7 +42,14 @@ from homeassistant.requirements import (
 )
 
 from .const import DOMAIN
-from .speciesnet.files import DOWNLOADS, KEEP_BYTES, WORK_BYTES, Download, is_ready
+from .speciesnet.files import (
+    DOWNLOADS,
+    KEEP_BYTES,
+    WORK_BYTES,
+    Download,
+    discard_damaged,
+    is_ready,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -79,6 +88,16 @@ class BadFileError(ModelError):
     """The model works, but not with this photo or clip."""
 
 
+def model_folder(hass: HomeAssistant) -> Path:
+    """Where the model files are."""
+    return Path(hass.config.cache_path(DOMAIN, "speciesnet"))
+
+
+def remove_model(hass: HomeAssistant) -> None:
+    """Delete the model files. Runs in the executor."""
+    _delete(model_folder(hass))
+
+
 @singleton(f"{DOMAIN}_local_model")
 @callback
 def async_get_model(hass: HomeAssistant) -> LocalModel:
@@ -91,7 +110,7 @@ class LocalModel:
 
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
-        self.folder = Path(hass.config.cache_path(DOMAIN, "speciesnet"))
+        self.folder = model_folder(hass)
         self.state = ModelState.STARTING
         self.progress: int | None = None
         self.error: str | None = None
@@ -99,8 +118,12 @@ class LocalModel:
         self._users: set[str] = set()
         self._listeners: list[Callable[[], None]] = []
         self._setup: asyncio.Task[None] | None = None
+        # Failures of the set-up or its test, and files it failed with, since it worked.
         self._failures = 0
+        self._crashed_with: set[str] = set()
         self._process: asyncio.subprocess.Process | None = None
+        # Those that were ended from here, and not because memory ran out.
+        self._ended: WeakSet[asyncio.subprocess.Process] = WeakSet()
         # Set when memory ran out: slower settings need less of it.
         self._save_memory = False
         self._log: deque[str] = deque(maxlen=20)
@@ -142,7 +165,9 @@ class LocalModel:
 
     @callback
     def _async_begin_setup(self, _now: datetime | None = None) -> None:
-        self._unsub_retry = None
+        if self._unsub_retry:  # Another account may begin before the time has come.
+            self._unsub_retry()
+            self._unsub_retry = None
         if self.ready or (self._setup and not self._setup.done()):
             return
         self._setup = self.hass.async_create_background_task(
@@ -161,17 +186,27 @@ class LocalModel:
             # An empty picture tells whether this computer has what it takes.
             await self._async_exchange({"test": True}, PHOTO_TIMEOUT)
         except (RequirementsNotFound, ModelError, ClientError, TimeoutError, OSError) as err:
-            self._async_failed(str(err) or type(err).__name__)
+            reason = str(err) or type(err).__name__
+            if getattr(err, "errno", None) == errno.ENOSPC:
+                # Everything else on this disk needs the space more.
+                await self.hass.async_add_executor_job(_delete, self.folder)
+            elif await self.hass.async_add_executor_job(discard_damaged, self.folder):
+                reason = f"a model file was damaged and is downloaded again ({reason})"
+            self._async_failed(reason)
             return
         self._failures = 0
         self._async_set(ModelState.READY)
-        ir.async_delete_issue(self.hass, DOMAIN, ISSUE_MODEL)
+        if not self._crashed_with:  # Else only a real photo can show that it works again.
+            ir.async_delete_issue(self.hass, DOMAIN, ISSUE_MODEL)
 
     @callback
-    def _async_failed(self, reason: str) -> None:
-        """Report a problem and try again later."""
+    def _async_failed(self, reason: str, *, file: str | None = None) -> None:
+        """Report a problem and try again later: soon when only a file was too much."""
         minutes = RETRY_MINUTES[min(self._failures, len(RETRY_MINUTES) - 1)]
-        self._failures += 1
+        if file:
+            self._crashed_with.add(file)
+        else:
+            self._failures += 1
         self.error = reason[:300]
         _LOGGER.warning(
             "The built-in wildlife model is not available (%s); trying again in %s minutes",
@@ -179,7 +214,8 @@ class LocalModel:
             minutes,
         )
         self._async_set(ModelState.FAILED, error=self.error)
-        if self._failures > 1:  # One hiccup is not worth a notice.
+        # One hiccup is not worth a notice, and neither is one bad photo.
+        if self._failures > 1 or len(self._crashed_with) > 1:
             ir.async_create_issue(
                 self.hass,
                 DOMAIN,
@@ -213,6 +249,7 @@ class LocalModel:
             self._unsub_retry = None
         if self._setup and not self._setup.done():
             self._setup.cancel()
+            await asyncio.wait({self._setup})  # Else a start right now would find it busy.
         await self._async_stop()
         self.state = ModelState.STARTING
 
@@ -231,11 +268,14 @@ class LocalModel:
     def _make_room(self) -> None:
         self.folder.mkdir(parents=True, exist_ok=True)
         have = sum(p.stat().st_size for p in self.folder.iterdir() if p.is_file())
-        free = shutil.disk_usage(self.folder).free + have
-        if free < WORK_BYTES:
+        if shutil.disk_usage(self.folder).free < WORK_BYTES - have:
+            # What was downloaded so far would only make it worse.
+            _delete(self.folder)
+            free = shutil.disk_usage(self.folder.parent).free
             raise ModelError(
                 f"setting it up needs {WORK_BYTES / 1e9:.1f} GB of free disk space"
-                f" ({KEEP_BYTES / 1e9:.1f} GB afterwards), but only {free / 1e9:.1f} GB is free"
+                f" ({KEEP_BYTES / 1e9:.1f} GB afterwards), but only"
+                f" {free // 10**8 / 10:.1f} GB is free"
             )
 
     async def _async_fetch(self, download: Download, done: int, total: int) -> None:
@@ -250,7 +290,8 @@ class LocalModel:
             headers={"Range": f"bytes={have}-"} if have else {},
             timeout=ClientTimeout(total=None, connect=30, sock_read=60),
         ) as response:
-            if have and response.status != HTTPStatus.PARTIAL_CONTENT:
+            restart = HTTPStatus.OK, HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE
+            if have and response.status in restart:
                 have = 0  # From the start: this server cannot resume, or not from there.
                 await run(part.unlink)
             response.raise_for_status()
@@ -267,12 +308,10 @@ class LocalModel:
         process = await self._async_spawn("prepare", str(self.folder))
         try:
             async with asyncio.timeout(PREPARE_TIMEOUT):
-                answer = await self._async_read(process)
+                await self._async_read(process)
                 await process.wait()
         finally:
-            _kill(process)
-        if not answer.get("ready"):
-            raise ModelError(answer.get("fatal") or "the model files could not be prepared")
+            self._kill(process)
 
     # --------------------------------------------------------------- process
 
@@ -304,12 +343,18 @@ class LocalModel:
         line = await process.stdout.readline()
         if not line:
             code = await process.wait()
-            if code == -signal.SIGKILL:  # Not by us: Linux does this to win back memory.
+            if process in self._ended:
+                raise ModelError("it was stopped")
+            if code == -signal.SIGKILL:  # Linux does this to win back memory.
                 self._save_memory = True
                 raise ModelError("the memory of this computer ran out")
             detail = f": {self._log[-1]}" if self._log else ""
             raise ModelError(f"the helper process ended unexpectedly (code {code}){detail}")
-        return json.loads(line)
+        answer = json.loads(line)
+        if fatal := answer.get("fatal"):
+            self._save_memory = self._save_memory or answer.get("out_of_memory", False)
+            raise ModelError(fatal)
+        return answer
 
     async def _async_start(self) -> asyncio.subprocess.Process:
         """The running helper, started if needed. Call with the lock held."""
@@ -319,13 +364,10 @@ class LocalModel:
         process = await self._async_spawn("serve", str(self.folder), *settings)
         try:
             async with asyncio.timeout(START_TIMEOUT):
-                answer = await self._async_read(process)
+                await self._async_read(process)
         except BaseException:
-            _kill(process)
+            self._kill(process)
             raise
-        if fatal := answer.get("fatal"):
-            _kill(process)
-            raise ModelError(fatal)
         self._process = process
         self._async_idle_later()
         return process
@@ -349,12 +391,18 @@ class LocalModel:
             self._unsub_idle = None
         process, self._process = self._process, None
         if process and process.returncode is None:
+            self._ended.add(process)
             process.stdin.close()  # It ends by itself...
             try:
                 async with asyncio.timeout(3):
                     await process.wait()
             except TimeoutError:
-                _kill(process)  # ...unless it is in the middle of a photo.
+                self._kill(process)  # ...unless it is in the middle of a photo.
+
+    def _kill(self, process: asyncio.subprocess.Process) -> None:
+        if process.returncode is None:
+            self._ended.add(process)
+            process.kill()
 
     # -------------------------------------------------------------- requests
 
@@ -383,13 +431,17 @@ class LocalModel:
         if not self.ready:
             raise ModelError(f"the built-in wildlife model is not ready ({self.state})")
         try:
-            return await self._async_exchange(request, timeout)
+            result = await self._async_exchange(request, timeout)
         except BadFileError:
             raise
         except ModelError as err:
             if self.ready:  # Nothing is wrong with the photo: see whether it recovers.
-                self._async_failed(str(err))
+                self._async_failed(str(err), file=request.get("photo") or request.get("clip"))
             raise
+        if self._crashed_with:
+            self._crashed_with.clear()
+            ir.async_delete_issue(self.hass, DOMAIN, ISSUE_MODEL)
+        return result
 
     async def _async_exchange(self, request: dict[str, Any], timeout: int) -> dict[str, Any]:
         """Send one request to the helper and return its answer."""
@@ -416,9 +468,7 @@ class LocalModel:
             process.stdin.write(line.encode())
             async with asyncio.timeout(timeout):
                 await process.stdin.drain()
-                answer = await self._async_read(process)
-            if fatal := answer.get("fatal"):
-                raise ModelError(fatal)
+                return await self._async_read(process)
         except (ModelError, OSError, TimeoutError, ValueError) as err:
             await self._async_abandon()
             raise ModelError(
@@ -428,17 +478,15 @@ class LocalModel:
             # The answer is still to come and would confuse the next request.
             await self._async_abandon()
             raise
-        return answer
 
     async def _async_abandon(self) -> None:
         if self._process:
-            _kill(self._process)
+            self._kill(self._process)
         await self._async_stop()
 
 
-def _kill(process: asyncio.subprocess.Process) -> None:
-    if process.returncode is None:
-        process.kill()
+def _delete(folder: Path) -> None:
+    shutil.rmtree(folder, ignore_errors=True)
 
 
 def _size(path: Path) -> int:

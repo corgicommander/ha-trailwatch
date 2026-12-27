@@ -14,6 +14,7 @@ import asyncio
 import base64
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from functools import partial
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -29,17 +30,21 @@ from homeassistant.util import dt as dt_util
 from .api import RevealError, RevealRefusedError
 from .archive import (
     FRAMES_FOLDER,
+    SAME_CLIP,
     VIDEO,
     archive_location,
     camera_of,
     capture_time,
+    captured_text,
     clip_number,
+    exclusive,
     find_copies,
     find_still,
     folder_of,
     locate_media,
     locate_relative,
     move_to_category,
+    pair_clips,
     photo_of,
     remove_copies,
     reunite_clips,
@@ -51,7 +56,7 @@ from .archive import (
     with_zone,
     write_atomic,
 )
-from .classifier import Classification, NotClassifiedError, NotReadyError
+from .classifier import Classification, NotClassifiedError, NotReadyError, RefusedError
 from .const import (
     CONF_AUTO_REQUEST_VIDEOS,
     CONF_DOWNLOAD_VIDEOS,
@@ -66,7 +71,7 @@ from .const import (
     VIDEO_REFUSED_WAIT_MINUTES,
     VIDEO_REQUEST_TIMEOUT_MINUTES,
 )
-from .labels import REFERENCE, UNCERTAIN, category_folder, labels_of
+from .labels import FALSE_POSITIVES, REFERENCE, UNCERTAIN, category_folder, labels_of
 from .waiting import WaitingList
 
 if TYPE_CHECKING:
@@ -77,10 +82,10 @@ _LOGGER = logging.getLogger(__name__)
 ISSUE_COPIES = "videos_stored_twice"
 SEEN_LIMIT = 5000
 BACKFILL_PAGES = 50
-# A clip uploaded this long after a photo with its number may belong to another.
-SAME_CLIP = timedelta(days=30)
 # Width of the frame that an alert shows.
 FRAME_SIZE = 1280
+# What a classification says about the place of a photo.
+_WHERE = ("category", "labels", "relative", "media_content_id", "image_url")
 
 
 class VideoManager:
@@ -103,10 +108,13 @@ class VideoManager:
         self.pending: dict[str, Any] | None = None
         self.last_result: str | None = None
         self.waiting = WaitingList()
+        # Clips, by id, that could not be archived yet: the download failed, or their
+        # photo is still to come.
+        self._late = WaitingList()
         self._not_before: datetime | None = None
-        self._sync: asyncio.Task[None] | None = None
+        self._sync: asyncio.Future[None] | None = None
         self._again = False
-        self._work: asyncio.Task[None] | None = None
+        self._work: asyncio.Future[None] | None = None
         self._listeners: list[Callable[[], None]] = []
 
     # ----------------------------------------------------------------- setup
@@ -122,6 +130,7 @@ class VideoManager:
             self.queue = [item for item in self.queue if item.get("by_hand")]
         self.pending = stored.get("pending")
         self.waiting.load(stored.get("waiting"))
+        self._late.load(stored.get("late"))
 
     @callback
     def async_start(self) -> None:
@@ -158,6 +167,7 @@ class VideoManager:
             "queue": self.queue,
             "pending": self.pending,
             "waiting": self.waiting.dump(),
+            "late": self._late.dump(),
         }
 
     # ------------------------------------------------------------------ sync
@@ -181,8 +191,12 @@ class VideoManager:
 
     @callback
     def _async_tick(self, _now: datetime | None = None) -> None:
-        if self.pending or self.queue or self.waiting.due():
+        # Photos and clips that wait for another try do not wait for Reveal as well.
+        self.coordinator.sorter.async_work()
+        if self.pending or self.queue:
             self.async_sync()
+        else:
+            self.async_work()
 
     async def _async_sync(self) -> None:
         if not self._reunited:
@@ -190,20 +204,16 @@ class VideoManager:
         while True:
             self._again = False
             if self.enabled and not self._synced:
-                await self._async_backfill()
+                await self._async_fetch_all()
             elif self.enabled or self.pending:
                 await self._async_fetch(size=50 if self.enabled else 10)
             await self._async_pump()
-            if self.waiting.due() and (self._work is None or self._work.done()):
-                # On its own: looking at a clip can take minutes.
-                self._work = self.coordinator.async_background(
-                    self._async_classify_waiting(), "Classify Reveal videos"
-                )
+            self.async_work()
             if not self._again:
                 return
 
-    async def _async_backfill(self) -> None:
-        """First run: archive every earlier clip quietly."""
+    async def _async_fetch_all(self) -> None:
+        """Go through all clips: at first, quietly, and for those that are late."""
         videos: list[dict[str, Any]] = []
         try:
             for page in range(BACKFILL_PAGES):
@@ -211,14 +221,32 @@ class VideoManager:
                 videos.extend(batch)
                 if len(batch) < 100:
                     break
-        except RevealError as err:
-            _LOGGER.warning("Unable to list Reveal videos: %s", err)
+        except RevealError as err:  # Reveal hiccups: try again next time.
+            _LOGGER.debug("Unable to list all Reveal videos: %s", err)
             return
         for video in reversed(videos):
-            await self._async_handle(video, quiet=True)
+            await self._async_handle(video, quiet=not self._synced)
+        listed = {str(video.get("videoId")) for video in videos}
+        for item in self._late.due():
+            if item["relative"] not in listed:  # Deleted in the Reveal app.
+                self._late.done(item)
+        if not self._synced:
+            _LOGGER.info("Looked through %s earlier Reveal videos", len(videos))
         self._synced = True
         self._changed()
-        _LOGGER.info("Archived %s earlier Reveal videos", len(videos))
+
+    async def async_pair(self) -> None:
+        """Older photos have arrived: some clips were stored alone without them."""
+        _, root = archive_location(self.hass)
+        review = self.coordinator.review
+        pairs = await self.hass.async_add_executor_job(
+            pair_clips, root, self.coordinator.own_folders(), review.sorted_by_hand
+        )
+        for frame, photo in pairs:
+            review.async_paired(frame, photo)
+        if pairs:
+            _LOGGER.info("Put %s Reveal videos next to their photos", len(pairs))
+            await review.async_refresh()
 
     async def _async_reunite(self) -> None:
         """Once: deal with clips that a release before 1.1 left behind."""
@@ -228,10 +256,12 @@ class VideoManager:
         copies = await self.hass.async_add_executor_job(find_copies, root, cameras)
         names = {copy.name for copy in copies}
         for relative in found:
-            # Nobody has looked at them. That is made up for where it costs nothing.
+            # Nobody has looked at them. That is made up for where it costs nothing
+            # and where a person has not decided already.
             free = self.coordinator.classifier.has_local
             wanted = self.coordinator.sorter.wanted(camera_of(relative))
-            if free and wanted and _name(relative) not in names:
+            decided = self.coordinator.review.perhaps_by_hand(photo_of(relative))
+            if free and wanted and not decided and _name(relative) not in names:
                 self.waiting.add(relative, live=False)
         self._reunited = True
         self._changed()
@@ -267,6 +297,10 @@ class VideoManager:
             return
         for video in reversed(videos):
             await self._async_handle(video, quiet=False)
+        late = {item["relative"] for item in self._late.due()}
+        listed = {str(video.get("videoId")) for video in videos}
+        if self.enabled and late - listed and not self.coordinator.photos_coming:
+            await self._async_fetch_all()
 
     async def _async_handle(self, video: dict[str, Any], *, quiet: bool) -> None:
         """Archive one clip that Reveal lists, unless it is known."""
@@ -279,56 +313,99 @@ class VideoManager:
         requested = self._requested(camera_id, video)
         if not self.enabled and not requested:
             return  # Not marked as seen, so turning downloads on fills the gap.
+        if not self._late.is_due(video_id) and not requested:
+            return
+        quiet = self._late.items.get(video_id, {}).get("quiet", quiet)
         _, root = archive_location(self.hass)
         uploaded = reveal_time(str(video.get("videoTimestamp") or ""))
+        now = dt_util.utcnow().isoformat()
+        first_seen = self._late.items.get(video_id, {}).get("since", now)
+        # Asked before looking for the photo, which may arrive during that.
+        complete = self.coordinator.has_photos_of(camera_id, datetime.fromisoformat(first_seen))
         still, archived = await self.hass.async_add_executor_job(
             find_still, root, camera, video_id, uploaded
         )
-        if requested:
-            still = (
-                await self.hass.async_add_executor_job(locate_relative, root, requested) or still
-            )
+        if requested and (
+            photo := await self.hass.async_add_executor_job(locate_relative, root, requested)
+        ):
+            # Not another one with the same number, which may have its clip already.
+            still = photo
+            archived = await self.hass.async_add_executor_job(_has_clip, root, still)
         taken = _taken(still)
         # Long after its photo it may be another clip, as the numbers start again
         # with a new card. Only the content can tell.
         doubtful = bool(
             archived and not requested and taken and uploaded and uploaded - taken > SAME_CLIP
         )
-        if archived and not doubtful:
+        if archived and not doubtful and video_id not in self._late:
             self._mark_seen(video_id, requested, still)
             return
+        # It stays on this list until it is dealt with, whatever comes in between.
+        self._late.add(video_id, quiet=quiet, since=first_seen)
+        late = self._late.items[video_id]
+        if not (still or requested or complete or self._late.is_old(late)):
+            self._changed()
+            return  # Maybe its photo was not listed yet, or not downloaded.
         try:
-            content = await self.coordinator.api.async_image(url)
-            if doubtful:
-                clip = root / video_of(still)
-                if await self.hass.async_add_executor_job(_contains, clip, content):
-                    self._mark_seen(video_id, None, still)
-                    return
-                still = None
-            if still is None:
-                stamp = uploaded.strftime("%Y-%m-%d_%H-%M-%S") if uploaded else "undated"
-                target = f"{camera}/{stamp}_{safe_name(video_id)}{VIDEO}"
+            if archived and not doubtful:  # A restart came right after it was stored.
+                relative = video_of(still)
             else:
-                target = video_of(still)
-            relative = await self.hass.async_add_executor_job(_store_clip, root, target, content)
+                content = await self.coordinator.api.async_image(url)
+                if doubtful:
+                    clip = root / video_of(still)
+                    if await self.hass.async_add_executor_job(_contains, clip, content):
+                        self._mark_seen(video_id, None, still)
+                        return
+                    still = None
+                if still is None:
+                    stamp = uploaded.strftime("%Y-%m-%d_%H-%M-%S") if uploaded else "undated"
+                    target = f"{camera}/{stamp}_{safe_name(video_id)}{VIDEO}"
+                else:
+                    target = video_of(still)
+                relative = await self.hass.async_add_executor_job(
+                    _store_clip, root, target, content
+                )
         except (RevealError, OSError) as err:
             _LOGGER.warning("Unable to archive the Reveal video %s: %s", video_id, err)
+            if self._late.failed(late, err):
+                self._seen[video_id] = None
+            self._changed()
             return
-        self._mark_seen(video_id, requested, still)
-        # Written at once: after a restart it must not be fetched again.
-        await self.async_save()
+        await self._async_archived(video_id, camera_id, uploaded, relative, requested, quiet)
+
+    async def _async_archived(
+        self,
+        video_id: str,
+        camera_id: str,
+        uploaded: datetime | None,
+        relative: str,
+        requested: str | None,
+        quiet: bool,
+    ) -> None:
+        """A clip is in its place: have it looked at, and tell about it."""
+        camera = camera_of(relative)
         name = self.coordinator.camera_title(camera)
+        photo = photo_of(relative)
         event_data = {
             "camera_id": camera_id,
             "camera_name": name,
             "media_type": "video",
             "captured_at": uploaded.isoformat() if uploaded else None,
             "taken": with_zone(_taken(relative)),
-            "local_path": str(root / relative),
+            "local_path": str(archive_location(self.hass)[1] / relative),
             "media_content_id": self.coordinator.media_id(relative),
             "photo_id": video_id,
-            "paired_photo": photo_of(relative) if still else None,
+            "paired_photo": None if _stands_in(photo) else photo,
         }
+        by_hand = bool(requested and self.pending.get("by_hand"))
+        self._mark_seen(video_id, requested, photo)
+        # Earlier clips are only looked at when that is free.
+        if self.coordinator.sorter.wanted(camera) and (
+            not quiet or self.coordinator.classifier.has_local
+        ):
+            self.waiting.add(relative, event=event_data, live=not quiet)
+        # Written at once: after a restart it must not be fetched again.
+        await self.async_save()
         if not quiet:
             self.hass.bus.async_fire(EVENT_NEW_MEDIA, event_data)
             if self.coordinator.options.get(CONF_PERSISTENT_NOTIFICATIONS, False):
@@ -338,18 +415,17 @@ class VideoManager:
                     title="Tactacam Reveal",
                     notification_id=f"tactacam_reveal_{video_id}_video",
                 )
-        # Earlier clips are only looked at when that is free.
-        if self.coordinator.sorter.wanted(camera) and (
-            not quiet or self.coordinator.classifier.has_local
-        ):
-            self.waiting.add(relative, event=event_data, live=not quiet)
-        self._changed()
+        if by_hand:  # Whoever asked for it has probably left the page.
+            await self.coordinator.alerts.async_video_ready(
+                name, relative if _stands_in(photo) else photo
+            )
 
     def _mark_seen(self, video_id: str, requested: str | None, still: str | None) -> None:
         self._seen[video_id] = None
+        self._late.items.pop(video_id, None)
         if requested:
             self.pending = None
-            self.last_result = f"Received the video for {_name(still or requested)}"
+            self.last_result = f"The video of {_moment(still or requested)} has arrived"
         self._changed()
 
     def _requested(self, camera_id: str, video: dict[str, Any]) -> str | None:
@@ -370,19 +446,38 @@ class VideoManager:
 
     # -------------------------------------------------------- classification
 
+    def _due(self) -> list[dict[str, Any]]:
+        """Clips to look at now: not before their photo, which comes first."""
+        photos = self.coordinator.sorter.waiting
+        return [item for item in self.waiting.due() if photo_of(item["relative"]) not in photos]
+
+    @callback
+    def async_work(self) -> None:
+        """Classify what is due, unless that is already happening.
+
+        On its own, because looking at a clip can take minutes.
+        """
+        if self._due() and (self._work is None or self._work.done()):
+            self._work = self.coordinator.async_background(
+                self._async_classify_waiting(), "Classify Reveal videos"
+            )
+
     async def _async_classify_waiting(self) -> None:
-        while due := self.waiting.due():
-            # New clips before those of the first sync.
-            item = next((item for item in due if item.get("live")), due[0])
+        while due := self._due():
+            # New clips before those of the first sync, and last what failed before.
+            item = min(due, key=lambda item: (item["tries"], not item.get("live")))
             try:
                 if self.coordinator.sorter.wanted(camera_of(item["relative"])):
-                    await self._async_classify(item)
+                    await self._async_classify(item, fire_event=item.get("fire_event", True))
                 self.waiting.done(item)
             except NotReadyError:
                 for item in due:
                     self.waiting.too_early(item)
             except FileNotFoundError:  # Deleted meanwhile.
                 self.waiting.done(item)
+            except RefusedError as err:
+                if self.waiting.refused(item, err):
+                    await self._async_give_up(item)
             except Exception as err:
                 expected = isinstance(err, NotClassifiedError)
                 log = _LOGGER.warning if expected else _LOGGER.exception
@@ -392,7 +487,29 @@ class VideoManager:
             finally:
                 self._changed()
 
-    async def _async_classify(self, item: dict[str, Any]) -> None:
+    async def async_look_again(self, relative: str, *, fire_event: bool) -> dict[str, Any]:
+        """An archived photo was classified on its own: its clip has a say, too.
+
+        Returns what that changed about the photo.
+        """
+        _, root = archive_location(self.hass)
+        clip = video_of(relative)
+        if not await self.hass.async_add_executor_job((root / clip).is_file):
+            return {}
+        try:
+            data = await self._async_classify({"relative": clip}, fire_event=fire_event)
+        except FileNotFoundError:  # Deleted meanwhile.
+            return {}
+        except Exception as err:  # Tried again later, and logged if it goes on.
+            _LOGGER.debug("Unable to classify the clip %s now: %s", clip, err)
+            self.waiting.add(clip, live=False, fire_event=fire_event)
+            self._changed()
+            return {}
+        return {key: data[key] for key in _WHERE} if data else {}
+
+    async def _async_classify(
+        self, item: dict[str, Any], *, fire_event: bool = True
+    ) -> dict[str, Any] | None:
         """Classify a clip; it can move its photo to a better folder."""
         classifier = self.coordinator.classifier
         _, root = archive_location(self.hass)
@@ -427,40 +544,59 @@ class VideoManager:
         finally:
             if picture:
                 await self.hass.async_add_executor_job(_unlink, root / picture)
-        await self._async_publish(item, result, frame)
+        return await self._async_publish(item, result, frame, fire_event=fire_event)
 
     async def _async_publish(
-        self, item: dict[str, Any], result: Classification, frame: bytes | None
-    ) -> None:
+        self,
+        item: dict[str, Any],
+        result: Classification,
+        frame: bytes | None,
+        *,
+        fire_event: bool = True,
+    ) -> dict[str, Any] | None:
         """Combine the verdicts of clip and photo, sort both, and announce news."""
         coordinator = self.coordinator
         _, root = archive_location(self.hass)
-        # Where both are now: a person may have sorted the photo meanwhile.
-        photo, is_frame = await self.hass.async_add_executor_job(
-            _photo_for_clip, root, item["relative"], frame
-        )
-        if photo is None:
-            return  # Neither a photo nor a frame to show for it.
-        current = folder_of(photo)
-        before = labels_of(current)
-        labels = before
-        target = current
-        if current == REFERENCE or coordinator.review.sorted_by_hand(photo):
-            pass  # A person decided; the clip only stays with its photo.
-        elif result.is_sighting:
-            labels = before | set(result.labels)
-            target = category_folder(labels)
-        elif current is None and photo not in coordinator.sorter.waiting:
-            target = result.category
-        if target is None:
-            return  # The photo is still to be classified and will take the clip along.
-        if target != current:
-            photo = await self.hass.async_add_executor_job(move_to_category, root, photo, target)
-        news = labels - before
+        for _ in range(3):
+            # Where both are now: a person may have sorted the photo meanwhile.
+            photo = await self.hass.async_add_executor_job(
+                _photo_for_clip, root, item["relative"], frame
+            )
+            if photo is None:
+                return None  # Neither a photo nor a frame to show for it.
+            arriving = folder_of(photo) is None and coordinator.archiving
+            if photo in coordinator.sorter.waiting or arriving:
+                # Once its clip has sorted it, nobody would look at it any more.
+                raise NotReadyError("The photo comes first")
+            current = folder_of(photo)
+            before = labels_of(current)
+            labels, target = self._combine(photo, result)
+            if target is None:
+                # Nobody has looked at the photo yet. That its clip is empty says nothing:
+                # the animal may have left. The clip goes where the photo is sorted to.
+                return None
+            if target == current:
+                break
+            if item.get("live"):  # Written down, because a restart can come any moment.
+                item["news"] = sorted(labels - before)
+                self._changed()
+            try:
+                photo = await self.hass.async_add_executor_job(
+                    partial(move_to_category, root, photo, target, follow=False)
+                )
+                break
+            except FileNotFoundError:  # A person is sorting it this very moment.
+                continue
+        else:
+            return None
+        news = labels - before or labels.intersection(item.get("news", ()))
         data = coordinator.sorter.result_data(photo, result, item.get("event"))
         data.update(category=target, labels=sorted(labels), media_type="video")
         data["video_content_id"] = coordinator.media_id(video_of(photo))
-        if news and frame and not is_frame:  # The photo does not show it.
+        if news and frame and not _stands_in(photo):  # The photo does not show it.
+            second = coordinator.classifier.frame_showing(result.local, news)
+            if second is not None:  # Nor does the most telling frame.
+                frame = await async_frame(self.hass, root / video_of(photo), second) or frame
             data["image_url"] = (
                 await self._async_link_frame(video_of(photo), frame) or data["image_url"]
             )
@@ -470,9 +606,28 @@ class VideoManager:
             live=item.get("live", False) and bool(news),
             first=not before,
             decided=result.category != UNCERTAIN,
+            fire_event=fire_event,
             why_not="nothing new in the video",
         )
+        self.waiting.done(item)  # Right now, so that a restart does not announce it again.
         await coordinator.review.async_refresh()
+        return data
+
+    def _combine(self, photo: str, result: Classification) -> tuple[set[str], str | None]:
+        """What the photo and its clip show together, and the folder for that. None is
+        for a photo that nobody has looked at yet."""
+        current = folder_of(photo)
+        known = labels_of(current)
+        if current == REFERENCE or self.coordinator.review.sorted_by_hand(photo):
+            return known, current  # A person decided; the clip only stays with its photo.
+        if result.is_sighting:
+            labels = known | set(result.labels)
+            return labels, category_folder(labels)
+        if current is None and _stands_in(photo):  # There is only the clip to go by.
+            return known, result.category
+        if current == FALSE_POSITIVES and result.category == UNCERTAIN:
+            return known, UNCERTAIN  # Somebody should look at the clip.
+        return known, current
 
     async def _async_link_frame(self, clip: str, frame: bytes) -> str | None:
         """Put a clip's telling frame where its small picture is, for the alert."""
@@ -490,9 +645,14 @@ class VideoManager:
         result = Classification(
             category=UNCERTAIN, reason=f"The clip could not be classified: {item['error']}"
         )
+        _, root = archive_location(self.hass)
+        frame = None
+        if _stands_in(photo_of(item["relative"])):  # Else there would be nothing to show.
+            clip = await self.hass.async_add_executor_job(locate_media, root, item["relative"])
+            frame = await async_frame(self.hass, clip) if clip else None
         try:
-            await self._async_publish(item, result, None)
-        except OSError as err:
+            await self._async_publish(item, result, frame)
+        except (OSError, NotReadyError) as err:
             _LOGGER.debug("Unable to file %s: %s", item["relative"], err)
 
     # --------------------------------------------------------------- requests
@@ -532,6 +692,7 @@ class VideoManager:
         (photo path) and labels. What a person asks for goes first."""
         photo_id = item["photo_id"]
         if self.pending and self.pending["photo_id"] == photo_id:
+            self.pending["by_hand"] = by_hand or self.pending.get("by_hand", False)
             return
         known = next((q for q in self.queue if q["photo_id"] == photo_id), None)
         if known and not by_hand:
@@ -567,7 +728,7 @@ class VideoManager:
             if now - requested < timedelta(minutes=VIDEO_REQUEST_TIMEOUT_MINUTES):
                 return
             self.last_result = (
-                f"The video for {_name(self.pending['relative'])} did not arrive within"
+                f"The video of {_moment(self.pending['relative'])} did not arrive within"
                 f" {VIDEO_REQUEST_TIMEOUT_MINUTES} minutes"
             )
             _LOGGER.warning("%s; moving on", self.last_result)
@@ -580,18 +741,18 @@ class VideoManager:
         cutoff = (now - timedelta(hours=VIDEO_QUEUE_MAX_AGE_HOURS)).isoformat()
         while self.queue:
             item = self._next()
-            name = _name(item["relative"])
+            moment = _moment(item["relative"])
             if item["queued_at"] < cutoff:
-                self.last_result = f"Gave up requesting the video for {name}"
+                self.last_result = f"The video of {moment} waited too long and was given up"
             elif await self.hass.async_add_executor_job(_has_clip, root, item["relative"]):
-                self.last_result = f"The video for {name} had already arrived"
+                self.last_result = f"The video of {moment} had already arrived"
             else:
                 await self._async_send_request(item, now)
                 return
             self._drop(item)
 
     async def _async_send_request(self, item: dict[str, Any], now: datetime) -> None:
-        name = _name(item["relative"])
+        moment = _moment(item["relative"])
         problem = None
         try:
             if await self.coordinator.api.async_request_video(item["photo_id"]):
@@ -599,7 +760,7 @@ class VideoManager:
         except RevealRefusedError as err:
             problem = f"Reveal did not accept the video request ({err})"
         except RevealError as err:
-            _LOGGER.debug("Unable to request the video for %s: %s", name, err)
+            _LOGGER.debug("Unable to request the video of %s: %s", moment, err)
             return  # Network trouble: try again next minute.
         if problem:
             # Probably it is busy with a clip requested elsewhere, which takes minutes.
@@ -607,7 +768,7 @@ class VideoManager:
             item["refused"] = item.get("refused", 0) + 1
             self.last_result = f"{problem}; trying again in {VIDEO_REFUSED_WAIT_MINUTES} minutes"
             if item["refused"] >= VIDEO_REFUSED_LIMIT:
-                self.last_result = f"Gave up on the video for {name}: {problem}"
+                self.last_result = f"The video of {moment} was given up: {problem}"
                 _LOGGER.warning("%s", self.last_result)
                 self._drop(item)
             self._changed()
@@ -618,7 +779,7 @@ class VideoManager:
             "requested_iso": now.isoformat(),
             "requested_at": int(now.timestamp() * 1000),
         }
-        self.last_result = f"Requested the video for {name}"
+        self.last_result = f"The camera was asked for the video of {moment}"
         self._changed()
 
     def _drop(self, item: dict[str, Any]) -> None:
@@ -639,6 +800,11 @@ def _name(relative: str) -> str:
     return relative.rsplit("/", 1)[-1]
 
 
+def _moment(relative: str) -> str:
+    """How messages to people name a photo."""
+    return captured_text(_name(relative)) or _name(relative)
+
+
 def _taken(relative: str | None) -> datetime | None:
     return capture_time(_name(relative)) if relative else None
 
@@ -647,6 +813,7 @@ def _unlink(path: Path) -> None:
     path.unlink(missing_ok=True)
 
 
+@exclusive
 def _store_clip(root: Path, target: str, content: bytes) -> str:
     """Write a clip next to its photo, wherever that is by now."""
     photo = locate_relative(root, photo_of(target))
@@ -670,28 +837,34 @@ def _contains(path: Path, content: bytes) -> bool:
     return path.is_file() and path.stat().st_size == len(content) and path.read_bytes() == content
 
 
-def _photo_for_clip(root: Path, clip: str, frame: bytes | None) -> tuple[str | None, bool]:
+@exclusive
+def _photo_for_clip(root: Path, clip: str, frame: bytes | None) -> str | None:
     """The photo to show for a clip, with both in the same folder.
 
     A clip without a photo gets the given frame as one, so that it shows up in
-    the gallery, the review screen and alerts; then the second value is True.
+    the gallery, the review screen and alerts.
     """
     clip = locate_relative(root, clip) or clip
     photo = locate_relative(root, photo_of(clip))
     if photo is None:
         if frame is None or not (root / clip).is_file():
-            return None, False
+            return None
         photo = photo_of(clip)
         write_atomic(root / photo, frame)
-        return photo, True
-    if video_of(photo) != clip and (root / clip).is_file():
+    elif video_of(photo) != clip and (root / clip).is_file():
         (root / clip).replace(root / video_of(photo))
-    return photo, False
+    return photo
 
 
-async def async_frame(hass: HomeAssistant, clip: Path) -> bytes | None:
+def _stands_in(photo: str) -> bool:
+    """Whether a photo is a frame of its clip: Reveal marks the photos with a clip."""
+    return "-V-" not in _name(photo)
+
+
+async def async_frame(hass: HomeAssistant, clip: Path, second: float | None = None) -> bytes | None:
     """A JPEG from inside a clip, taken by ffmpeg."""
-    for seconds in (5, 1, 0):  # Clips are 10-20 s; some are much shorter.
+    # Clips are 10-20 s; some are much shorter.
+    for seconds in (5, 1, 0) if second is None else (second,):
         try:
             process = await asyncio.create_subprocess_exec(
                 get_ffmpeg_manager(hass).binary,

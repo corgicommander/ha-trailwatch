@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
 
 from homeassistant.exceptions import HomeAssistantError
 
+from custom_components.tactacam_reveal.archive import PHOTO, move_to_category
 from custom_components.tactacam_reveal.photo_page import async_register_websocket
 
 from .conftest import ago
@@ -180,6 +183,50 @@ async def test_page_and_undo(hass, setup, archive, waiting, ws):
     assert wrong["error"]["message"] == "Something else was sorted in the meantime"
     assert (await send("review", waiting[1], action="undo"))["success"]
     assert details(hass).attributes["file"] == waiting[1]
+
+
+def test_two_who_sort_the_same_photo(archive) -> None:
+    """The classifier and a person in the same moment: the person wins."""
+    camera = archive / "Back_Field"
+    camera.mkdir(parents=True)
+
+    def model(name):
+        with suppress(FileNotFoundError):  # It notices that somebody else was faster.
+            move_to_category(archive, name, "deer", follow=False)
+
+    with ThreadPoolExecutor(2) as pool:
+        for number in range(200):
+            name = f"Back_Field/{number}{PHOTO}"
+            (archive / name).write_bytes(JPEG)
+            by_model = pool.submit(model, name)
+            moved = pool.submit(move_to_category, archive, name, "fox").result()
+            by_model.result()
+            assert (archive / moved).is_file(), number
+
+
+async def test_ai_that_has_not_seen_the_video(hass, setup, archive, waiting, ai):
+    """It finds nothing in the photo. The doubt may have been about the video."""
+    folder = archive / "Back_Field" / "uncertain"
+    (folder / waiting[0].replace("_photo.jpg", "_video.mp4")).write_bytes(b"clip")
+    entry = await setup(STRONG)
+    review = entry.runtime_data.review
+    ai.says("falsepositives")
+    for name in waiting[:2]:
+        await review.async_ask_ai(f"Back_Field/uncertain/{name}")
+    assert [path for path in review.items if waiting[1] in path] == []
+    assert review.items[0].endswith(waiting[0])
+    assert "has not seen the video" in review.note(waiting[0])["reason"]
+
+
+async def test_label_from_a_page_opened_earlier(hass, setup, archive):
+    """It names the clip, which has got a frame as its photo since then."""
+    stem = "Back_Field/deer/2026-12-20_10-00-00_CAM1-12202026100000-SYFW00007"
+    (archive / stem).parent.mkdir(parents=True)
+    for ending in ("_photo.jpg", "_video.mp4"):
+        (archive / f"{stem}{ending}").write_bytes(JPEG)
+    entry = await setup()
+    await entry.runtime_data.review.async_sort("raccoon", f"{stem}_video.mp4")
+    assert {path.split("/")[1] for path in files(archive)} == {"raccoon"}
 
 
 async def test_photo_that_is_gone(hass, setup, archive, waiting, ws):

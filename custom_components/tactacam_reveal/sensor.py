@@ -12,12 +12,13 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.const import PERCENTAGE, EntityCategory
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
 from .archive import camera_of, capture_time, captured_text
-from .const import CONF_AI_COST_PER_CALL, DEFAULT_AI_COST_PER_CALL
+from .const import CONF_AI_COST_PER_CALL, DEFAULT_AI_COST_PER_CALL, DOMAIN
 from .coordinator import RevealConfigEntry, RevealCoordinator
 from .entity import async_add_per_camera, camera_device_info, hub_device_info
 from .labels import pretty_category
@@ -40,6 +41,11 @@ async def async_setup_entry(
     ]
     if coordinator.model:
         hub.append(BuiltInModelSensor(coordinator))
+    else:  # Another classifier was chosen since.
+        entities = er.async_get(hass)
+        unique_id = f"{entry.entry_id}_{BuiltInModelSensor.key}"
+        if entity_id := entities.async_get_entity_id("sensor", DOMAIN, unique_id):
+            entities.async_remove(entity_id)
     async_add_entities(hub)
     async_add_per_camera(
         coordinator,
@@ -254,12 +260,12 @@ class _HubSensor(SensorEntity):
 
     _attr_has_entity_name = True
     _attr_should_poll = False
-    _id: str
+    key: str
 
     def __init__(self, coordinator: RevealCoordinator) -> None:
         self._coordinator = coordinator
         entry_id = coordinator.entry.entry_id
-        self._attr_unique_id = f"{entry_id}_{self._id}"
+        self._attr_unique_id = f"{entry_id}_{self.key}"
         self._attr_device_info = hub_device_info(entry_id)
 
     @property
@@ -278,10 +284,11 @@ class _HubSensor(SensorEntity):
 class ProcessingSensor(_HubSensor):
     """Progress of a running archive classification, or idle."""
 
-    _id = "processing"
+    key = "processing"
     _attr_name = "Photo processing"
     # The gallery page finds it by this.
     _attr_translation_key = "photo_processing"
+    _unrecorded_attributes = frozenset({"processed", "older_photos"})
     _attr_icon = "mdi:progress-clock"
 
     @property
@@ -312,7 +319,7 @@ class ProcessingSensor(_HubSensor):
 class BuiltInModelSensor(_HubSensor):
     """What the built-in wildlife model is doing."""
 
-    _id = "built_in_model"
+    key = "built_in_model"
     _attr_name = "Built-in model"
     _attr_translation_key = "built_in_model"
     _attr_icon = "mdi:brain"
@@ -341,7 +348,7 @@ class BuiltInModelSensor(_HubSensor):
 class ReviewQueueSensor(_HubSensor):
     """Photos the classifiers were unsure about, waiting for a person."""
 
-    _id = "review_queue"
+    key = "review_queue"
     _attr_name = "Photos to review"
     _attr_translation_key = "photos_to_review"
     _attr_icon = "mdi:image-search-outline"
@@ -366,7 +373,7 @@ class ReviewQueueSensor(_HubSensor):
 class ReviewDetailsSensor(_HubSensor):
     """Position in the review queue, with what the classifier thought."""
 
-    _id = "review_details"
+    key = "review_details"
     _attr_name = "Review details"
     # Translation keys let the review card find its entities.
     _attr_translation_key = "review_details"
@@ -420,7 +427,7 @@ class ReviewDetailsSensor(_HubSensor):
 class VideoRequestsSensor(_HubSensor):
     """Video requests: queued, outstanding and the last outcome."""
 
-    _id = "video_requests"
+    key = "video_requests"
     _attr_name = "Video requests"
     _attr_translation_key = "video_requests"
     _attr_icon = "mdi:video-wireless-outline"

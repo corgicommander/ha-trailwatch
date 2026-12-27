@@ -112,10 +112,10 @@ class TactacamReviewCard extends HTMLElement {
         </div>
       </div></ha-card>`;
     setText(this._part("title"), this._config.title);
-    this._picker = new LabelPicker(this._part("picker"), (label, done) => this._sort(label, done));
+    this._picker = new LabelPicker(this._part("picker"), (label, photo) => this._sort(label, photo));
     const acts = {
-      previous: () => this._press("previous"),
-      next: () => this._press("next"),
+      previous: () => this._step("previous"),
+      next: () => this._step("next"),
       reference: () => this._sort("reference"),
       ask: () => this._askAi(),
       undo: () => this._undo(),
@@ -162,6 +162,7 @@ class TactacamReviewCard extends HTMLElement {
       this._stopVideo();
     }
     this._camera = a.camera_folder;
+    this._picker.photo = { camera: a.camera_folder, file: a.file };
     this._mediaId = a.media_content_id;
     // The access token in the link changes now and then; the photo does not.
     const shown = `${a.file} ${photo.state}`;
@@ -224,23 +225,25 @@ class TactacamReviewCard extends HTMLElement {
     });
   }
 
-  _press(name) {
+  _step(name) {
+    this._picker.clear(); // It was meant for the photo that is left now.
     return this._run(
       () => this._hass.callService("button", "press", { entity_id: this._ids[name] }),
       false,
     );
   }
 
-  _sort(label, done) {
+  /** `photo` is given when it is not the one on the card any more. */
+  _sort(label, photo) {
     return this._run(async () => {
-      const file = this._file;
-      const result = await this._command("sort", { label });
-      done?.();
+      const { camera, file } = photo || { camera: this._camera, file: this._file };
+      const result = await this._command("sort", { camera, file, label });
+      this._picker.clear();
       this._toast(
         label === "reference" ? "Saved as reference photo" : `Sorted as ${result.category}`,
         file,
       );
-    });
+    }, !photo);
   }
 
   _askAi() {
@@ -254,6 +257,7 @@ class TactacamReviewCard extends HTMLElement {
   async _undo() {
     const last = this._state("details")?.attributes.last_sorted;
     if (!last) return;
+    this._picker.clear();
     await this._run(async () => {
       await this._command("review", {
         action: "undo",
@@ -321,9 +325,13 @@ class TactacamReviewCard extends HTMLElement {
     this._dialog.style.cssText =
       "border:none;padding:0;margin:0;width:100vw;height:100dvh;max-width:none;max-height:none";
     this._viewer = document.createElement("trailwatch-viewer");
+    this._viewer.setAttribute("large", "");
     this._viewer.addEventListener("viewer-close", () => this._closeViewer());
     // Sorted there: the card has already moved on.
-    this._viewer.addEventListener("viewer-moved", () => this._closeViewer());
+    this._viewer.addEventListener("viewer-moved", ({ detail }) => {
+      this._closeViewer();
+      this._toast(`Sorted as ${detail.category}`, item.file);
+    });
     this._dialog.addEventListener("cancel", () => this._closeViewer());
     this._dialog.append(this._viewer);
     document.body.append(this._dialog);
@@ -346,8 +354,8 @@ class TactacamReviewCard extends HTMLElement {
     if (ev.ctrlKey || ev.metaKey || ev.altKey || this._part("body").hidden) return;
     if (ev.composedPath()[0] instanceof HTMLVideoElement) return; // It seeks with them.
     const action = {
-      ArrowLeft: () => this._press("previous"),
-      ArrowRight: () => this._press("next"),
+      ArrowLeft: () => this._step("previous"),
+      ArrowRight: () => this._step("next"),
       e: () => this._sort("falsepositives"),
       E: () => this._sort("falsepositives"),
     }[ev.key];

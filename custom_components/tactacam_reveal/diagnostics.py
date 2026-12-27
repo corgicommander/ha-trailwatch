@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
+
+from yarl import URL
 
 from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.core import HomeAssistant
 
 from .const import (
+    CONF_AI_INSTRUCTIONS,
     CONF_CAMERAS,
     CONF_CLASSIFIER_TOKEN,
     CONF_CLASSIFIER_URL,
@@ -20,7 +24,7 @@ from .const import (
 from .coordinator import RevealConfigEntry
 
 TO_REDACT = {CONF_USERNAME, CONF_PASSWORD, CONF_CLASSIFIER_TOKEN, CONF_NOTIFY_DEVICES}
-TO_REDACT |= {CONF_SCENE_NOTES, CONF_CLASSIFIER_URL}
+TO_REDACT |= {CONF_AI_INSTRUCTIONS, CONF_SCENE_NOTES, CONF_CLASSIFIER_URL}
 # Of a camera's status only what helps to find a problem: the rest has serial
 # numbers and phone numbers in it.
 STATUS_KEYS = ("batteryLevel", "signal", "firmware", "firmwareVersion")
@@ -39,6 +43,7 @@ async def async_get_config_entry_diagnostics(
         for folder, settings in (options.get(CONF_CAMERAS) or {}).items()
     }
     model, videos, sorter = coordinator.model, coordinator.videos, coordinator.sorter
+    server = URL(coordinator.classifier.url).host
     return {
         "entry": async_redact_data(dict(entry.data), TO_REDACT),
         "options": async_redact_data(options, TO_REDACT),
@@ -61,7 +66,7 @@ async def async_get_config_entry_diagnostics(
             "built_in_model": (
                 {
                     "state": model.state,
-                    "problem": model.error,
+                    "problem": _plain(model.error, server),
                     "seconds_per_photo": model.seconds_per_photo,
                 }
                 if model
@@ -69,7 +74,7 @@ async def async_get_config_entry_diagnostics(
             ),
             "ai_task_entity": coordinator.classifier.ai_entity,
             "ai_task_entity_strong": coordinator.classifier.ai_entity_strong,
-            "ai_fallback_error": coordinator.health.ai_error,
+            "ai_fallback_error": _plain(coordinator.health.ai_error, server),
         },
         "usage": coordinator.stats.usage,
         "review_counts": {
@@ -78,8 +83,8 @@ async def async_get_config_entry_diagnostics(
         },
         "seen_records": len(coordinator.seen),
         "waiting": {
-            "photos": [_waiting(item) for item in sorter.waiting.items.values()],
-            "videos": [_waiting(item) for item in videos.waiting.items.values()],
+            "photos": [_waiting(item, server) for item in sorter.waiting.items.values()],
+            "videos": [_waiting(item, server) for item in videos.waiting.items.values()],
         },
         "video_requests": {
             "queued": len(videos.queue),
@@ -94,5 +99,14 @@ async def async_get_config_entry_diagnostics(
     }
 
 
-def _waiting(item: dict[str, Any]) -> dict[str, Any]:
-    return {key: item.get(key) for key in ("tries", "after", "error")}
+def _plain(error: str | None, server: str | None) -> str | None:
+    """An error without the server's address and without paths, as those have the name
+    of the camera in them."""
+    if error and server:
+        error = error.replace(server, "<server>")
+    return error and re.sub(r"/[^'\"\s]*", "<path>", error)
+
+
+def _waiting(item: dict[str, Any], server: str | None) -> dict[str, Any]:
+    error = _plain(item.get("error"), server)
+    return {"tries": item.get("tries"), "after": item.get("after"), "error": error}

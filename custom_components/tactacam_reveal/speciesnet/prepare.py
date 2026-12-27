@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import gzip
-import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import tarfile
@@ -19,8 +19,10 @@ from .files import (
     DOWNLOADS,
     GEOFENCE,
     LABELS,
+    MODEL_FILES,
     READY,
     TAXONOMY,
+    checksum,
 )
 from .weights import convert_classifier, convert_detector
 
@@ -34,30 +36,36 @@ _CHECKPOINT = "classifier.pt"
 
 def prepare(folder: Path) -> None:
     """Convert the downloads and delete them."""
+    download = DETECTOR
     try:
         _write(folder / DETECTOR_BIN, convert_detector, folder / DETECTOR.name)
+        download = CLASSIFIER
         _extract(folder / CLASSIFIER.name, folder)
         _write(folder / CLASSIFIER_BIN, convert_classifier, folder / _CHECKPOINT)
         _check_labels(folder)
     except Exception as err:
-        # A full disk is not their fault. Anything else is, and they are fetched again.
+        # All of this can be made again, and no disk may stay full because of it.
+        for name in (*MODEL_FILES, _CHECKPOINT):
+            (folder / name).unlink(missing_ok=True)
+        # A full disk is not its fault. Anything else is, and it is fetched again.
         if isinstance(err, gzip.BadGzipFile) or not isinstance(err, (MemoryError, OSError)):
-            for download in DOWNLOADS:
-                (folder / download.name).unlink(missing_ok=True)
+            (folder / download.name).unlink(missing_ok=True)
         raise
-    (folder / READY).touch()
+    checksums = {name: checksum(folder / name) for name in MODEL_FILES}
+    (folder / READY).write_text(json.dumps(checksums), encoding="utf-8")
     for name in (*(download.name for download in DOWNLOADS), _CHECKPOINT):
         (folder / name).unlink(missing_ok=True)
 
 
 def _write(target: Path, convert: Callable[[str, str, BinaryIO], None], checkpoint: Path) -> None:
     """Convert one checkpoint, unless that was done before."""
-    if target.is_file() and _sha256(target) == _SHA256[target.name]:
+    if target.is_file() and checksum(target) == _SHA256[target.name]:
         return
     graph = (Path(__file__).parent / target.name).with_suffix(".param")
     with target.open("wb") as out:
         convert(str(checkpoint), graph.read_text(encoding="utf-8"), out)
-    if _sha256(target) != _SHA256[target.name]:
+        os.fsync(out)  # A power cut must not leave a marker without the file.
+    if checksum(target) != _SHA256[target.name]:
         target.unlink()
         raise ValueError(f"{checkpoint.name} is damaged or not the version that was tested")
 
@@ -76,6 +84,7 @@ def _extract(archive: Path, folder: Path) -> None:
             source = files.extractfile(members[info[key]])
             with source, (folder / name).open("wb") as out:
                 shutil.copyfileobj(source, out, 1024 * 1024)
+                os.fsync(out)
 
 
 def _check_labels(folder: Path) -> None:
@@ -86,8 +95,3 @@ def _check_labels(folder: Path) -> None:
         if (found := sum(1 for _ in labels)) != int(number.removeprefix("0=")):
             raise ValueError(f"{found} labels do not fit the species model")
     json.loads((folder / GEOFENCE).read_text(encoding="utf-8"))
-
-
-def _sha256(path: Path) -> str:
-    with path.open("rb") as file:
-        return hashlib.file_digest(file, "sha256").hexdigest()

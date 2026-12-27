@@ -20,7 +20,7 @@ from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import selector
 
-from .api import RevealApi, RevealAuthenticationError, RevealError
+from .api import RevealApi, RevealAuthenticationError, RevealError, RevealLockedError
 from .const import (
     CLASSIFIER_BUILT_IN,
     CLASSIFIER_NONE,
@@ -63,7 +63,7 @@ from .const import (
     classifier_mode,
 )
 from .health import async_ask_server, async_token_accepted
-from .speciesnet.places import country_code, region_code
+from .speciesnet.places import country_code, region_code, short_country_code
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -105,10 +105,11 @@ def _optional(key: str, current: Mapping[str, Any], default: Any = None) -> vol.
 def _check_places(user_input: dict[str, Any], hass: HomeAssistant) -> dict[str, str]:
     """Bring country and region into the form the models know, or complain."""
     errors = {}
-    country = user_input.get(CONF_COUNTRY) or hass.config.country
-    if country and not country_code(country):
+    country = country_code(user_input.get(CONF_COUNTRY) or hass.config.country)
+    if user_input.get(CONF_COUNTRY) and not country:
         errors[CONF_COUNTRY] = "unknown_country"
-    if region := user_input.get(CONF_ADMIN1_REGION):
+    region = user_input.get(CONF_ADMIN1_REGION)
+    if region and country in ("USA", None):  # Only there do the models know states.
         if code := region_code(region):
             user_input[CONF_ADMIN1_REGION] = code
         else:
@@ -169,6 +170,8 @@ class TactacamRevealConfigFlow(ConfigFlow, domain=DOMAIN):
             await api.async_cameras()
         except RevealAuthenticationError:
             return {"base": "invalid_auth"}
+        except RevealLockedError:
+            return {"base": "too_many_attempts"}
         except RevealError as err:
             _LOGGER.warning("Unable to connect to Reveal: %s", err)
             return {"base": "cannot_connect"}
@@ -179,7 +182,10 @@ class TactacamRevealConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             user_input[CONF_USERNAME] = user_input[CONF_USERNAME].strip()
-            await self.async_set_unique_id(user_input[CONF_USERNAME].lower())
+            # An attempt that was left halfway must not block this one.
+            await self.async_set_unique_id(
+                user_input[CONF_USERNAME].lower(), raise_on_progress=False
+            )
             self._abort_if_unique_id_configured()
             errors = await self._async_check_account(user_input)
             if not errors:
@@ -494,10 +500,7 @@ class TactacamRevealOptionsFlow(OptionsFlowWithReload):
                 return await self.async_step_camera_settings()
             errors["base"] = "no_camera_selected"
         customized = self._current.get(CONF_CAMERAS) or {}
-        titles = {folder: folder.replace("_", " ") for folder in customized}
-        # While Reveal cannot be reached there is only what was customized.
-        if coordinator := getattr(self.config_entry, "runtime_data", None):
-            titles |= {f: coordinator.camera_title(f) for f in coordinator.folders.values()}
+        titles = self._camera_titles()
         return self.async_show_form(
             step_id="cameras",
             errors=errors,
@@ -520,6 +523,15 @@ class TactacamRevealOptionsFlow(OptionsFlowWithReload):
             ),
         )
 
+    def _camera_titles(self) -> dict[str, str]:
+        """The current names of the cameras by archive folder."""
+        customized = self._current.get(CONF_CAMERAS) or {}
+        titles = {folder: folder.replace("_", " ") for folder in customized}
+        # While Reveal cannot be reached there is only what was customized.
+        if coordinator := getattr(self.config_entry, "runtime_data", None):
+            titles |= {f: coordinator.camera_title(f) for f in coordinator.folders.values()}
+        return titles
+
     async def async_step_camera_settings(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
@@ -539,7 +551,7 @@ class TactacamRevealOptionsFlow(OptionsFlowWithReload):
         return self.async_show_form(
             step_id="camera_settings",
             description_placeholders={
-                "camera": ", ".join(c.replace("_", " ") for c in self._cameras)
+                "camera": ", ".join(self._camera_titles()[folder] for folder in self._cameras)
             },
             data_schema=vol.Schema(
                 {
@@ -560,5 +572,4 @@ class TactacamRevealOptionsFlow(OptionsFlowWithReload):
 
 def _known_country(current: Mapping[str, Any]) -> dict[str, Any]:
     """The country for its selector, which only takes two-letter codes."""
-    country = (current.get(CONF_COUNTRY) or "").strip().upper()
-    return {CONF_COUNTRY: country if len(country) == 2 else None}
+    return {CONF_COUNTRY: short_country_code(current.get(CONF_COUNTRY))}

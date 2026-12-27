@@ -11,7 +11,7 @@
       },
       "classifier": {
         "title": "Sort photos",
-        "description": "Trailwatch can sort every photo by what is in it, so that you only get alerts for real sightings.\n\nThe **built-in model** (Google SpeciesNet) runs on this Home Assistant. It is free, and photos stay at home. It downloads about 500 MB once. While it looks at photos it needs free memory: about 1 GB on ARM computers and 2 GB on Intel or AMD.",
+        "description": "Trailwatch can sort every photo by what is in it, so that you only get alerts for real sightings.\n\nThe **built-in model** (Google SpeciesNet) runs on this Home Assistant. It is free, and photos stay at home. It downloads about 500 MB once. While it looks at photos it needs free memory: about 1.4 GB on Apple Silicon and Raspberry Pi 5, and 2.6 GB on Intel, AMD and older ARM computers. With less it works more slowly, down to 0.8 and 1.5 GB.",
         "data": {
           "classifier": "Who looks at the photos?",
           "country": "Country",
@@ -54,6 +54,7 @@
     "error": {
       "cannot_connect": "Could not connect to Reveal. Check the internet connection and try again.",
       "invalid_auth": "Reveal rejected the email or password",
+      "too_many_attempts": "Reveal does not accept another try right now, because the password was wrong too often. Wait 15 minutes and try again.",
       "ai_no_attachments": "This AI Task entity cannot look at images",
       "cannot_reach_classifier": "No classifier server answered at this address",
       "invalid_token": "The server does not accept this token",
@@ -122,7 +123,7 @@
       },
       "notifications": {
         "title": "Phone notifications",
-        "description": "Sightings are sent with their photo to the selected phones. Every classified photo also fires the tactacam_reveal_media_classified event for your own automations; its notify field follows these rules too.",
+        "description": "Sightings are sent with their photo to the selected phones. Every newly classified photo or video also fires the tactacam_reveal_media_classified event for your own automations; its notify field follows these rules too.",
         "data": {
           "notify_devices": "Phones to notify",
           "notify_cooldown_minutes": "Cooldown for repeat sightings",
@@ -167,7 +168,7 @@
           "video_request_labels": "Animals that trigger a video request"
         },
         "data_description": {
-          "video_request_labels": "Comma-separated animals, for example: deer, turkey, coyote, turtle. **Leave blank to request ALL videos**, including those of empty photos. A list needs a classifier or an AI Task, as photos have to be sorted first."
+          "video_request_labels": "Comma-separated animals, for example: deer, turkey, coyote, turtle. **Leave blank to request ALL videos**, including those of empty photos. Reveal delivers one after the other: on a busy day the requests that wait longest are dropped. A list needs a classifier or an AI Task, as photos have to be sorted first."
         }
       },
       "server": {
@@ -184,7 +185,7 @@
       },
       "notifications_off": {
         "title": "Phone notifications",
-        "description": "**No alerts can be sent yet**, because nothing is set up to sort the photos. Choose a local classifier or an AI Task entity on the Classification page.\n\nSightings are sent with their photo to the selected phones. Every classified photo also fires the tactacam_reveal_media_classified event for your own automations; its notify field follows these rules too.",
+        "description": "**No alerts can be sent yet**, because nothing is set up to sort the photos. Choose a local classifier or an AI Task entity on the Classification page.\n\nSightings are sent with their photo to the selected phones. Every newly classified photo or video also fires the tactacam_reveal_media_classified event for your own automations; its notify field follows these rules too.",
         "data": {
           "notify_devices": "Phones to notify",
           "notify_cooldown_minutes": "Cooldown for repeat sightings",
@@ -280,7 +281,11 @@
         },
         "include_sorted": {
           "name": "Include sorted photos",
-          "description": "Also re-classify photos already in a category folder, except those sorted by hand."
+          "description": "Also re-classify photos that already have a label, except those sorted by hand. Photos sorted before version 1.1 are left out as well, as nobody kept track of who sorted them."
+        },
+        "include_by_hand": {
+          "name": "Include photos sorted by hand",
+          "description": "Re-classify every photo except reference photos, whoever sorted it. This replaces your own labels and cannot be undone."
         }
       }
     },

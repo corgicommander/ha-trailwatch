@@ -158,6 +158,35 @@ async def test_hand_sorted_photos_stay(hass, setup, archive, loose, ai):
     assert f"Back_Field/fox/{loose[0]}" in files(archive)
 
 
+async def test_labels_from_before_anybody_kept_track(hass, setup, archive, loose, ai):
+    """They may be from a person, so only an explicit wish replaces them."""
+    folder = archive / "Back_Field"
+    for name, label in zip(loose[:3], ("fox", "falsepositives", "uncertain"), strict=True):
+        (folder / label).mkdir()
+        (folder / name).rename(folder / label / name)
+    await setup(AI, entry_id="entry")
+    # What is in review was never decided.
+    assert await call(hass, "classify_archive", camera="Back_Field", include_sorted=True) == {
+        "queued": 1
+    }
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert await call(hass, "classify_archive", camera="Back_Field", include_by_hand=True) == {
+        "queued": 3
+    }
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert sum(path.startswith("Back_Field/deer/") for path in files(archive)) == 3
+
+
+async def test_later_labels_are_known(hass, setup, archive, loose, ai):
+    """With nothing sorted at the start, the model's own labels can be redone."""
+    entry = await setup(AI)
+    assert await call(hass, "classify_archive") == {"queued": 6}
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert await call(hass, "classify_archive", include_sorted=True) == {"queued": 6}
+
+
 async def test_photos_nobody_could_look_at(hass, setup, archive, loose, ai):
     """In review because of an outage: the next run takes them again, but not the
     ones that the AI was unsure about."""
@@ -247,16 +276,23 @@ async def test_media_browser(hass, setup, archive, loose, ai):
     assert "/Creek/deer/" in item.url
 
 
-async def test_diagnostics(hass, setup, loose, ai):
+async def test_diagnostics(hass, setup, loose, ai, aioclient_mock):
     """Nothing in it that identifies the owner or gives access."""
+    aioclient_mock.get("http://bobs-mac:8765/health", exc=TimeoutError())
     entry = await setup(
         {
             **AI,
-            "classifier": "none",
+            "classifier": "server",
+            "classifier_url": "http://bobs-mac:8765",
             "classifier_token": "token-1",
+            "ai_instructions": "Ignore the dog of 12 Oak Lane",
             "cameras": {"Back_Field": {"scene_notes": "behind Bob's house"}},
         }
     )
+    waiting = entry.runtime_data.sorter.waiting
+    waiting.add("Back_Field/x_photo.jpg")
+    error = OSError("File exists: '/media/Back_Field/deer', Cannot connect to host bobs-mac:8765")
+    waiting.failed(*waiting.items.values(), error)
     text = json.dumps(await async_get_config_entry_diagnostics(hass, entry), default=str)
     for private in (
         "secret",
@@ -264,9 +300,11 @@ async def test_diagnostics(hass, setup, loose, ai):
         "356938",
         "40.1",
         "Bob",
+        "Oak Lane",
         "Back",
         "Creek",
         "token-1",
     ):
         assert private not in text
     assert "reveal-pro-4-tms" in text
+    assert "File exists: '<path>', Cannot connect to host <server>:8765" in text

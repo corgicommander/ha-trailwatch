@@ -18,7 +18,14 @@ import numpy as np
 from PIL import Image
 import pytest
 
-from custom_components.tactacam_reveal.speciesnet import clips, detector, images, prepare, weights
+from custom_components.tactacam_reveal.speciesnet import (
+    clips,
+    detector,
+    images,
+    prepare,
+    weights,
+    worker,
+)
 from custom_components.tactacam_reveal.speciesnet.engine import telling
 from custom_components.tactacam_reveal.speciesnet.ensemble import (
     BLANK,
@@ -26,7 +33,15 @@ from custom_components.tactacam_reveal.speciesnet.ensemble import (
     VEHICLE,
     Ensemble,
 )
-from custom_components.tactacam_reveal.speciesnet.files import CLASSIFIER, DETECTOR, is_ready
+from custom_components.tactacam_reveal.speciesnet.files import (
+    CLASSIFIER,
+    DETECTOR,
+    MODEL_FILES,
+    READY,
+    checksum,
+    discard_damaged,
+    is_ready,
+)
 from custom_components.tactacam_reveal.speciesnet.places import country_code, region_code
 
 DEER = "d1;mammalia;artiodactyla;cervidae;odocoileus;virginianus;white-tailed deer"
@@ -89,7 +104,16 @@ def test_country(text, code) -> None:
 
 @pytest.mark.parametrize(
     ("text", "code"),
-    [("tx", "TX"), ("US-TX", "TX"), ("Texas", "TX"), ("new york", "NY"), ("Bavaria", None)],
+    [
+        ("tx", "TX"),
+        ("US-TX", "TX"),
+        ("Texas", "TX"),
+        ("new york", "NY"),
+        ("Bavaria", None),
+        # With one that does not exist, the model would rule out nearly every animal.
+        ("US", None),
+        ("PN", None),
+    ],
 )
 def test_state(text, code) -> None:
     """However a state is written."""
@@ -128,11 +152,21 @@ def test_load(tmp_path) -> None:
     exif = Image.Exif()
     exif[0x0112] = 6
     Image.new("RGB", (80, 40), "red").save(tmp_path / "a.jpg", exif=exif)
-    assert images.load(str(tmp_path / "a.jpg")).shape == (80, 40, 3)
+    image, whole = images.load(str(tmp_path / "a.jpg"))
+    assert (image.shape, whole) == ((80, 40, 3), True)
     Image.effect_noise((400, 300), 80).save(tmp_path / "b.jpg")
     content = (tmp_path / "b.jpg").read_bytes()
     (tmp_path / "b.jpg").write_bytes(content[: len(content) // 2])
-    assert images.load(str(tmp_path / "b.jpg")).shape == (300, 400, 3)
+    image, whole = images.load(str(tmp_path / "b.jpg"))
+    assert (image.shape, whole) == ((300, 400, 3), False)
+    # Some cameras leave out the end marker. Nothing of the picture is missing then.
+    assert content.endswith(b"\xff\xd9")
+    (tmp_path / "b.jpg").write_bytes(content[:-2])
+    assert images.load(str(tmp_path / "b.jpg"))[1]
+    (tmp_path / "c.jpg").write_bytes(b"<html>")
+    with pytest.raises(OSError, match="cannot identify"):
+        images.load(str(tmp_path / "c.jpg"))
+    assert images.load(str(tmp_path / "a.jpg"))[1]
 
 
 def test_detector() -> None:
@@ -337,7 +371,7 @@ def downloads(tmp_path, monkeypatch) -> Path:
 
     monkeypatch.setattr(prepare, "convert_detector", copy)
     monkeypatch.setattr(prepare, "convert_classifier", copy)
-    monkeypatch.setattr(prepare, "_sha256", lambda path: path.read_bytes().decode())
+    monkeypatch.setattr(prepare, "checksum", lambda path: path.read_bytes().decode())
     monkeypatch.setattr(
         prepare, "_SHA256", {"detector.bin": "detector", "classifier.bin": "classifier"}
     )
@@ -359,6 +393,53 @@ def test_prepare(downloads) -> None:
     ]
 
 
+def test_file_that_was_damaged_later(downloads, monkeypatch) -> None:
+    """Everything is made again if a file is not what it was."""
+    monkeypatch.undo()
+    folder = downloads
+    for name in MODEL_FILES:
+        (folder / name).write_bytes(name.encode())
+    assert not discard_damaged(folder)  # Not ready in the first place.
+    checksums = {name: checksum(folder / name) for name in MODEL_FILES}
+    (folder / READY).write_text(json.dumps(checksums))
+    assert not discard_damaged(folder)
+    assert is_ready(folder)
+    (folder / "labels.txt").write_bytes(b"half")
+    assert discard_damaged(folder)
+    assert not is_ready(folder)
+    (folder / READY).write_bytes(b"")
+    assert discard_damaged(folder)
+
+
+def test_free_memory(tmp_path) -> None:
+    """In a container with a limit. Files that Linux keeps in memory do not count."""
+    megabyte = 1024**2
+    (tmp_path / "memory.max").write_text(f"{100 * megabyte}\n")
+    (tmp_path / "memory.current").write_text(f"{99 * megabyte}\n")
+    (tmp_path / "memory.stat").write_text(
+        f"anon {9 * megabyte}\nactive_file {30 * megabyte}\ninactive_file {60 * megabyte}\n"
+    )
+    assert worker.free_memory(tmp_path) == 91
+    (tmp_path / "memory.max").write_text("max\n")
+    assert worker.free_memory(tmp_path) != 91
+
+
+@pytest.mark.parametrize(
+    ("machine", "half", "memory"),
+    [
+        ("aarch64", 1024, (800, 1400)),  # Apple Silicon, Raspberry Pi 5.
+        ("aarch64", 0, (1500, 2600)),  # Raspberry Pi 4.
+        ("x86_64", 0, (1500, 2600)),
+    ],
+)
+def test_needed_memory(monkeypatch, machine, half, memory) -> None:
+    """Processors that compute with 16-bit numbers need half as much."""
+    ncnn = types.SimpleNamespace(cpu_support_arm_asimdhp=lambda: half)
+    monkeypatch.setitem(sys.modules, "ncnn", ncnn)
+    monkeypatch.setattr(worker.platform, "machine", lambda: machine)
+    assert worker.needed_memory() == memory
+
+
 def test_damaged_download(downloads) -> None:
     """It is not used, and fetched again."""
     (downloads / DETECTOR.name).write_bytes(b"something else")
@@ -366,6 +447,15 @@ def test_damaged_download(downloads) -> None:
         prepare.prepare(downloads)
     assert not is_ready(downloads)
     assert not (downloads / DETECTOR.name).exists()
+    assert (downloads / CLASSIFIER.name).exists()
+
+
+def test_web_page_instead_of_the_archive(downloads) -> None:
+    """For maintenance, for example. The other download is still good."""
+    (downloads / CLASSIFIER.name).write_bytes(b"<html>Back soon</html>")
+    with pytest.raises(tarfile.ReadError):
+        prepare.prepare(downloads)
+    assert {path.name for path in downloads.iterdir()} == {DETECTOR.name}
 
 
 def test_disk_full(downloads, monkeypatch) -> None:
@@ -378,3 +468,5 @@ def test_disk_full(downloads, monkeypatch) -> None:
     with pytest.raises(OSError, match="No space"):
         prepare.prepare(downloads)
     assert (downloads / DETECTOR.name).exists()
+    # What was made so far can be made again, and would keep the disk full.
+    assert {path.name for path in downloads.iterdir()} == {DETECTOR.name, CLASSIFIER.name}
