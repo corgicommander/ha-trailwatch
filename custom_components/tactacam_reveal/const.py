@@ -1,3 +1,10 @@
+"""Constants and option names."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
 DOMAIN = "tactacam_reveal"
 CONF_USERNAME = "username"
 CONF_PASSWORD = "password"
@@ -17,8 +24,14 @@ EVENT_NEW_MEDIA = "tactacam_reveal_new_media"
 EVENT_MEDIA_CLASSIFIED = "tactacam_reveal_media_classified"
 STORAGE_VERSION = 1
 
-# Classification options. A local camera-trap classifier server is tried first;
-# the AI Task entity is the fallback when it is missing or not confident.
+# Which local classifier looks at photos first. The AI Task entity gets what it
+# is not sure about, or everything when there is none.
+CONF_CLASSIFIER = "classifier"
+CLASSIFIER_BUILT_IN = "built_in"
+CLASSIFIER_SERVER = "server"
+CLASSIFIER_NONE = "none"
+CLASSIFIERS = (CLASSIFIER_BUILT_IN, CLASSIFIER_SERVER, CLASSIFIER_NONE)
+
 CONF_AUTO_CLASSIFY = "auto_classify"
 CONF_CLASSIFIER_URL = "classifier_url"
 CONF_CLASSIFIER_TOKEN = "classifier_token"
@@ -50,6 +63,10 @@ CONF_NOTIFY_COOLDOWN = "notify_cooldown_minutes"
 CONF_ONLY_NOTIFY_LABELS = "only_notify_labels"
 DEFAULT_NOTIFY_COOLDOWN = 15
 
+# Photos and clips that arrive later than this are archived and sorted, but no
+# longer announced: nobody wants an alert for last week's deer.
+FRESH_HOURS = 24
+
 # Per-camera overrides, stored as options["cameras"][<camera folder>].
 CONF_CAMERAS = "cameras"
 CONF_CAMERA_CLASSIFY = "classify"
@@ -63,43 +80,9 @@ CONF_FALSE_POSITIVE_RETENTION_DAYS = "false_positive_retention_days"
 CLASSIFIER_HEALTH_INTERVAL = 60
 CLASSIFIER_OFFLINE_ISSUE_MINUTES = 10
 
-
-def archive_location(hass):
-    """Return the exposed media directory id and Reveal archive path."""
-    media_dirs = hass.config.media_dirs
-    if media_dirs:
-        source_id = "local" if "local" in media_dirs else next(iter(media_dirs))
-        from pathlib import Path
-
-        return source_id, Path(media_dirs[source_id]) / "tactacam_reveal"
-    from pathlib import Path
-
-    return "local", Path(hass.config.path("media")) / "tactacam_reveal"
-
-
-def locate_media(root, relative: str):
-    """Find an archived file, following it if it was sorted into a subfolder.
-
-    Returns None when the path escapes the archive or no file matches.
-    """
-    from pathlib import Path
-    import re
-
-    base = Path(root).resolve()
-    candidate = (base / relative).resolve()
-    try:
-        parts = candidate.relative_to(base).parts
-    except ValueError:
-        return None
-    if candidate.is_file():
-        return candidate
-    if len(parts) < 2 or not re.fullmatch(r"[\w.-]+", parts[-1]):
-        return None
-    camera_dir = base / parts[0]
-    if not camera_dir.is_dir():
-        return None
-    return next((p for p in camera_dir.rglob(parts[-1]) if p.is_file()), None)
-
+# When a photo or clip could not be classified, try again after this many
+# minutes; after the last try it goes to "Needs review".
+RETRY_MINUTES = (5, 15, 60, 240, 720)
 
 # Videos are uploaded on request only. Reveal handles one request at a time, so
 # requests are queued and the next is sent once the previous video arrived.
@@ -107,6 +90,20 @@ CONF_AUTO_REQUEST_VIDEOS = "auto_request_videos"
 CONF_VIDEO_REQUEST_LABELS = "video_request_labels"
 VIDEO_POLL_SECONDS = 60
 VIDEO_REQUEST_TIMEOUT_MINUTES = 60
-VIDEO_REQUEST_RETRIES = 3
+# Reveal refuses a request while it is busy with another one.
+VIDEO_REFUSED_WAIT_MINUTES = 10
+VIDEO_REFUSED_LIMIT = 6
 VIDEO_QUEUE_LIMIT = 20
 VIDEO_QUEUE_MAX_AGE_HOURS = 6
+
+
+def classifier_mode(options: Mapping[str, Any]) -> str:
+    """Which local classifier to use.
+
+    Entries from before 1.1 do not have this setting: they use the server when
+    they have its address, and only the AI otherwise.
+    """
+    mode = options.get(CONF_CLASSIFIER)
+    if mode in CLASSIFIERS:
+        return mode
+    return CLASSIFIER_SERVER if options.get(CONF_CLASSIFIER_URL) else CLASSIFIER_NONE

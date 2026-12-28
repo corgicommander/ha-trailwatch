@@ -1,21 +1,24 @@
+"""How far back "Process recent photos" goes."""
+
 from __future__ import annotations
 
 from homeassistant.components.number import NumberMode, RestoreNumber
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory, UnitOfTime
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import DEFAULT_BACKLOG_DAYS, DOMAIN
+from .const import DEFAULT_BACKLOG_DAYS
+from .coordinator import RevealConfigEntry, RevealCoordinator
 from .entity import hub_device_info
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    entry: RevealConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    async_add_entities([BacklogDaysNumber(hass.data[DOMAIN][entry.entry_id], entry)])
+    """Set up the number."""
+    async_add_entities([BacklogDaysNumber(entry.runtime_data)])
 
 
 class BacklogDaysNumber(RestoreNumber):
@@ -32,17 +35,18 @@ class BacklogDaysNumber(RestoreNumber):
     _attr_native_step = 1
     _attr_native_unit_of_measurement = UnitOfTime.DAYS
 
-    def __init__(self, coordinator, entry: ConfigEntry) -> None:
+    def __init__(self, coordinator: RevealCoordinator) -> None:
         self._coordinator = coordinator
-        self._attr_unique_id = f"{entry.entry_id}_backlog_days"
-        self._attr_device_info = hub_device_info(entry.entry_id)
+        entry_id = coordinator.entry.entry_id
+        self._attr_unique_id = f"{entry_id}_backlog_days"
+        self._attr_device_info = hub_device_info(entry_id)
         self._attr_native_value = DEFAULT_BACKLOG_DAYS
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        if (last := await self.async_get_last_number_data()) is not None:
-            if last.native_value is not None:
-                self._attr_native_value = last.native_value
+        last = await self.async_get_last_number_data()
+        if last is not None and last.native_value is not None:
+            self._attr_native_value = last.native_value
         self._coordinator.backlog_days = int(self._attr_native_value)
 
     async def async_set_native_value(self, value: float) -> None:
