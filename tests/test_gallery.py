@@ -19,6 +19,8 @@ from custom_components.tactacam_reveal.gallery import async_register
 from .conftest import ago
 from .fakes import JPEG, archived, files, photo
 
+DAYS = ("since", "until")
+
 
 def jpeg(color: str = "green", size: tuple[int, int] = (1280, 720)) -> bytes:
     """A real photo."""
@@ -31,16 +33,21 @@ def jpeg(color: str = "green", size: tuple[int, int] = (1280, 720)) -> bytes:
 def pictures(archive: Path) -> dict[str, str]:
     """An archive with a bit of everything; name -> file."""
     names = {}
-    for name, camera, folder, hours, clip in (
-        ("deer", "Back_Field", "deer", 1, True),
-        ("both", "Back_Field", "deer-human", 2, False),
-        ("turkey", "Creek", "turkey", 30, False),
-        ("doubtful", "Creek", "uncertain", 31, True),
-        ("empty", "Creek", "falsepositives", 50, False),
-        ("new", "Creek", "", 51, False),
-        ("scene", "Creek", "reference", 52, False),
+    # Around noon, so that the days are the same at any hour the tests run.
+    noon = ago().replace(hour=12, minute=0, second=0)
+    for number, (name, camera, folder, hours, clip) in enumerate(
+        (
+            ("deer", "Back_Field", "deer", 24, True),
+            ("both", "Back_Field", "deer-human", 25, False),
+            ("turkey", "Creek", "turkey", 48, False),
+            ("doubtful", "Creek", "uncertain", 49, True),
+            ("empty", "Creek", "falsepositives", 72, False),
+            ("new", "Creek", "", 73, False),
+            ("scene", "Creek", "reference", 74, False),
+        ),
+        start=1,
     ):
-        item = photo("CAM1", ago(hours=hours), hours)
+        item = photo("CAM1", noon - timedelta(hours=hours), number)
         path = archive / camera / folder / archived(item)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(jpeg())
@@ -81,21 +88,16 @@ async def ws(hass, setup, hass_ws_client):
         ({"what": "everything"}, ["deer", "both", "turkey", "doubtful", "empty", "new"]),
         ({"what": "everything", "videos": True}, ["deer", "doubtful"]),
         ({"camera": "Creek"}, ["turkey"]),
-        ({"until": f"{ago(hours=30):%Y-%m-%d}"}, ["turkey"]),
-        (
-            {
-                "what": "everything",
-                "since": f"{ago(hours=30):%Y-%m-%d}",
-                "until": f"{ago(hours=30):%Y-%m-%d}",
-            },
-            ["turkey", "doubtful"],
-        ),
+        ({"until": 2}, ["turkey"]),
+        ({"what": "everything", "since": 2, "until": 2}, ["turkey", "doubtful"]),
         ({"what": "moose"}, []),
     ],
 )
 async def test_filters(hass, pictures, ws, wanted, found):
-    """Newest first, and only what was asked for."""
+    """Newest first, and only what was asked for. A number stands for that many days ago."""
     send = await ws()
+    days = {key: f"{ago(days=n):%Y-%m-%d}" for key, n in wanted.items() if key in DAYS}
+    wanted = {**wanted, **days}
     result = (await send("gallery", **wanted))["result"]
     names = {file: name for name, file in pictures.items()}
     assert [names[item["file"]] for item in result["items"]] == found
@@ -228,7 +230,7 @@ async def test_download_selection(hass, archive, pictures, ws, hass_client_no_au
     with zipfile.ZipFile(io.BytesIO(content)) as packed:
         assert packed.testzip() is None
         names = packed.namelist()
-        taken = ago(hours=1)
+        taken = ago(days=1).replace(hour=12)
         assert f"Back Field {taken:%Y-%m-%d %H}" in names[0]
         assert names[0].endswith(" Deer.jpg")
         assert names[1] == names[0].replace(".jpg", ".mp4")
