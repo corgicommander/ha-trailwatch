@@ -119,7 +119,7 @@ def _to_do(hass: HomeAssistant, items: list[Item]) -> dict[str, Any]:
         for item in items:
             if (
                 item.camera in cameras
-                and item.is_in(UNSORTED)
+                and coordinator.sorter.not_looked_at(item.path)
                 # These are sorted without being asked for.
                 and item.path not in coordinator.sorter.waiting
                 and item.path not in coordinator.videos.waiting

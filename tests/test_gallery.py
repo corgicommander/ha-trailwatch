@@ -17,7 +17,7 @@ from custom_components.tactacam_reveal.archive import clean_thumbnails, scan
 from custom_components.tactacam_reveal.gallery import async_register
 
 from .conftest import ago
-from .fakes import archived, files, photo
+from .fakes import JPEG, archived, files, photo
 
 
 def jpeg(color: str = "green", size: tuple[int, int] = (1280, 720)) -> bytes:
@@ -131,6 +131,10 @@ async def test_what_is_left_to_do(hass, setup, archive, pictures, ai, hass_ws_cl
     """The page offers to sort loose photos and videos, and to fetch older photos."""
     reveal.pages = False  # So that the first sync cannot be complete.
     (archive / "Creek/2026-11-01_10-00-00_CAM2-7_video.mp4").write_bytes(b"clip")
+    # In review since an outage, because nobody could look at it.
+    missed = "Creek/uncertain/2026-11-02_10-00-00_CAM2-8_photo.jpg"
+    (archive / missed).parent.mkdir(exist_ok=True)
+    (archive / missed).write_bytes(JPEG)
     for number in range(100):
         reveal.add("CAM1", ago(hours=300 - number), number)
     assert await async_setup_component(hass, "http", {})
@@ -145,6 +149,8 @@ async def test_what_is_left_to_do(hass, setup, archive, pictures, ai, hass_ws_cl
         return result["sortable"]["photos"], result["sortable"]["videos"], result["older"]
 
     assert await look() == (101, 1, False)  # With what is unsorted of the other camera.
+    coordinator.review.async_record(missed, {"source": "none", "category": "uncertain"})
+    assert await look() == (102, 1, False)
     coordinator._complete.clear()
     coordinator.options["cameras"] = {"Creek": {"classify": False}}
     assert await look() == (100, 0, True)

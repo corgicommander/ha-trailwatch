@@ -295,6 +295,7 @@ async def test_error_while_resuming(hass, aioclient_mock) -> None:
     model.async_use("entry")
     await model._setup
     assert model.failed
+    assert model.error == "files.example did not deliver the model (HTTP 503)"
     assert part.read_bytes() == b"123"
     await model.async_release("entry")
 

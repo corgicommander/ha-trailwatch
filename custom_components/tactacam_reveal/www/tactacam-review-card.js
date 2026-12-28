@@ -435,7 +435,8 @@ if (!customElements.get("tactacam-review-card")) {
     type: "tactacam-review-card",
     name: "Trailwatch Review",
     description: "Sort trail camera photos the classifier was unsure about.",
-    documentationURL: "https://github.com/corgicommander/ha-trailwatch#review-card",
+    documentationURL:
+      "https://github.com/corgicommander/ha-trailwatch/blob/main/docs/guide.md#review-card",
     preview: false,
   });
 }
