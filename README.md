@@ -1,4 +1,4 @@
-AI disclosure: This project was developed with the assistance of AI tools (Claude Code).
+AI disclosure: This project was developed with the assistance of AI tools (Claude Opus 5.5, Claude Opus 5.6).
 
 <!-- ha-marketplace:exclude-start -->
 <img src="images/icon.png" alt="" width="80" align="right">
@@ -9,6 +9,8 @@ AI disclosure: This project was developed with the assistance of AI tools (Claud
 Home Assistant integration for Tactacam Reveal trail cameras. It archives your photos and
 videos at home, recognizes the animals in them, and alerts your phone only when there is
 something to see.
+
+![The Trail cameras page, a download, and the review card on a phone](images/screenshots.webp)
 
 > **Unofficial**, and not affiliated with Tactacam. It uses the Reveal web portal's private
 > API, which can change at any time. Version 1.0 is in use with two Reveal Pro 4. Version 1.1
@@ -31,9 +33,9 @@ something to see.
 
 [![Open Trailwatch in the Home Assistant Marketplace or HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=corgicommander&repository=ha-trailwatch&category=integration)
 
-The button opens the Marketplace, or HACS before Home Assistant 2026.11, and offers to add
-Trailwatch as a custom repository, for which you need a GitHub account. Download it there,
-and restart if you are asked to. Or copy `custom_components/tactacam_reveal` to
+The button opens Trailwatch in Home Assistant's Marketplace or HACS (before version 2026.11)
+and offers to add it as a custom repository, for which you need a GitHub account. Download
+it there, and restart if you are asked to. Or copy `custom_components/tactacam_reveal` to
 `config/custom_components/` and restart.
 <!-- ha-marketplace:exclude-end -->
 
