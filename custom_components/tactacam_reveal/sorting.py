@@ -340,7 +340,7 @@ class PhotoSorter:
             self.batch_running = False
             raise
         if not include_by_hand:
-            wanted = self._not_by_hand if include_sorted else self._not_looked_at
+            wanted = self._not_by_hand if include_sorted else self.not_looked_at
             photos = [relative for relative in photos if wanted(relative)]
         # New ones that wait for their next try are tried now, but still as news.
         photos = [r for r in photos if r not in self.waiting and r not in clips]
@@ -359,7 +359,7 @@ class PhotoSorter:
     def _not_by_hand(self, relative: str) -> bool:
         return not self.coordinator.review.perhaps_by_hand(relative)
 
-    def _not_looked_at(self, relative: str) -> bool:
+    def not_looked_at(self, relative: str) -> bool:
         """Whether a photo is unsorted, or in review only because of an outage."""
         folder = folder_of(relative)
         if folder == UNCERTAIN:

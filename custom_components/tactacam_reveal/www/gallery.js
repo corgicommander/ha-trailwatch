@@ -364,7 +364,8 @@ class TrailwatchGallery extends HTMLElement {
     let act = "";
     let label = "";
     if (model?.state === "failed") {
-      text = `The wildlife model does not work yet: ${model.attributes.problem || "unknown problem"}`;
+      const problem = (model.attributes.problem || "unknown problem").replace(/\.$/, "");
+      text = `The wildlife model does not work yet: ${problem}. Trailwatch tries again by itself.`;
     } else if (["starting", "downloading", "preparing"].includes(model?.state)) {
       const step = { downloading: `downloading, ${progress ?? 0} %`, preparing: "nearly done" };
       text = `The wildlife model is being set up (${step[model.state] || "starting"}). New photos are sorted after that.`;

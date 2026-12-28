@@ -24,6 +24,7 @@ import shutil
 import signal
 import sys
 from typing import Any
+from urllib.parse import urlparse
 from weakref import WeakSet
 
 from aiohttp import ClientError, ClientTimeout
@@ -294,7 +295,9 @@ class LocalModel:
             if have and response.status in restart:
                 have = 0  # From the start: this server cannot resume, or not from there.
                 await run(part.unlink)
-            response.raise_for_status()
+            if response.status >= HTTPStatus.BAD_REQUEST:
+                host = urlparse(download.url).hostname
+                raise ModelError(f"{host} did not deliver the model (HTTP {response.status})")
             with await run(open, part, "ab") as file:
                 async for chunk in response.content.iter_chunked(1024 * 1024):
                     await run(file.write, chunk)
