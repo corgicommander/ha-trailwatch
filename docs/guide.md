@@ -167,9 +167,10 @@ on an iPhone, and Claude as the AI Task, in the United States.
 
 Version 1.1 has run there since December 27, 2026. Tested on that setup: the update from
 1.0, checking Reveal for photos, a new photo sorted by the built-in model and its alert on the
-phone, the photo list, a zip download, and the built-in model on archived photos. **Not seen
-there yet**: a requested video, which was only tested with a stand-in for the Reveal service.
-Other camera models, Raspberry Pi and Android are untested. Reports are welcome.
+phone, requested videos, the Trail cameras page with photos and videos, a zip download, and
+the built-in model on archived photos. Only tested with a stand-in for the Reveal service:
+fetching older photos and changing the password. Other camera models, Raspberry Pi and Android
+are untested. Reports are welcome.
 
 ## Running the tests
 

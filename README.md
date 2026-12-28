@@ -13,10 +13,10 @@ something to see.
 ![The Trail cameras page, a download, and the review card on a phone](images/screenshots.webp)
 
 > **Unofficial**, and not affiliated with Tactacam. It uses the Reveal web portal's private
-> API, which can change at any time. Version 1.1 has been in use with two Reveal Pro 4 since
-> December 27, 2026, so it's still new. Not tested yet: requesting a video with real cameras,
-> other camera models, Raspberry Pi and Android ([details](docs/guide.md#tested-with)). The
-> code hasn't had an independent review.
+> API, which can change at any time. Tested on my own Home Assistant with two Reveal Pro 4
+> and an iPhone: new photos, animal recognition, alerts, videos and downloads all work.
+> Version 1.1 is still new (December 2026). Not tested: other camera models, Raspberry Pi and
+> Android ([details](docs/guide.md#tested-with)). The code hasn't had an independent review.
 
 ## What you get
 
