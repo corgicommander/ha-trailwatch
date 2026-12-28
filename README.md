@@ -13,9 +13,10 @@ something to see.
 ![The Trail cameras page, a download, and the review card on a phone](images/screenshots.webp)
 
 > **Unofficial**, and not affiliated with Tactacam. It uses the Reveal web portal's private
-> API, which can change at any time. Version 1.1 has been in use
-> with two Reveal Pro 4 since December 27, 2026, so it's still new
-> ([what's been tested](docs/guide.md#tested-with)). The code has had no independent review.
+> API, which can change at any time. Version 1.1 has been in use with two Reveal Pro 4 since
+> December 27, 2026, so it's still new. Not tested yet: requesting a video with real cameras,
+> other camera models, Raspberry Pi and Android ([details](docs/guide.md#tested-with)). The
+> code hasn't had an independent review.
 
 ## What you get
 

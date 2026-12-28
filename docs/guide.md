@@ -35,9 +35,8 @@ The first two can be combined with an **AI Task** entity, which then only gets w
 local model is not sure about, and everything new while the local model does not work. It
 has to be able to look at images.
 
-The **classifier server** is the separate
-[camera-trap-classifier](https://github.com/corgicommander/camera-trap-classifier). It
-uses the same models as the built-in one, and is there for computers too small for it.
+The **classifier server** is a separate program from before Trailwatch had its own model. It
+isn't published any more. If you already run one, it keeps working.
 
 Set the **country**, and in the United States the **state**: the model then rules out
 animals that do not live there.
@@ -167,9 +166,9 @@ plan, Home Assistant OS in a virtual machine on an Apple Silicon Mac, the Compan
 on an iPhone, and Claude as the AI Task, in the United States.
 
 Version 1.1 has run there since December 27, 2026. Tested on that setup: the update from
-1.0, checking Reveal for photos, the photo list, playing videos, a zip download, and the
-built-in model on archived photos. **Not seen there yet**: a new photo from a camera, a phone
-alert and a requested video. Those were only tested with a stand-in for the Reveal service.
+1.0, checking Reveal for photos, a new photo sorted by the built-in model and its alert on the
+phone, the photo list, a zip download, and the built-in model on archived photos. **Not seen
+there yet**: a requested video, which was only tested with a stand-in for the Reveal service.
 Other camera models, Raspberry Pi and Android are untested. Reports are welcome.
 
 ## Running the tests
