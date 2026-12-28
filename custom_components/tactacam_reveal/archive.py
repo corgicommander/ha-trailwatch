@@ -221,6 +221,21 @@ def locate_relative(root: Path, relative: str) -> str | None:
     return found.relative_to(root.resolve()).as_posix() if found else None
 
 
+def locate_shown(root: Path, camera: str, file: str) -> str | None:
+    """The copy of a photo that the gallery shows, archive-relative.
+
+    A photo can be there twice. The one that was sorted has the label and the clip.
+    """
+    found = locate_media(root, f"{camera}/{file}")
+    if found is None:
+        return None
+    base = root.resolve()
+    if found.parent == base / camera:
+        copies = sorted(found.parent.glob(f"[!.@]*/{file}"))
+        found = next((path for path in copies if path.parent.name != REFERENCE), found)
+    return found.relative_to(base).as_posix()
+
+
 @exclusive
 def move_to_category(root: Path, relative: str, folder: str, *, follow: bool = True) -> str:
     """Move a photo and its clip into <camera>/<folder>/; return the new path.

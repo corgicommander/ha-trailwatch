@@ -47,10 +47,10 @@ animals that do not live there.
 SpeciesNet needs PyTorch, which cannot be installed on Home Assistant OS. Trailwatch
 downloads the two official networks (MegaDetector v5a from GitHub, SpeciesNet v4.0.3a
 from Kaggle, no account needed) and converts them for
-[ncnn](https://github.com/Tencent/ncnn), a small library that does run there. In a
-comparison with Google's own program on 136 photos, 174 of 180 animals, people and
-vehicles got exactly the same answer, and the other six only a more or less precise name.
-A photo takes about 3 seconds on a four-core Intel or AMD computer.
+[ncnn](https://github.com/Tencent/ncnn), a small library that does run there. On 788
+archived photos from two cameras, it gave the same answer as Google's own program for 752.
+Most of the others got a more or less precise name for the same animal. A photo takes about
+1 second on an Apple Silicon Mac and 3 seconds on a four-core Intel or AMD computer.
 
 They run in a helper process that starts when there is a photo, gives way to everything
 else on the computer, and ends two minutes after the last one, so it uses no memory the
@@ -162,14 +162,15 @@ exclude them in the settings of its
 
 ## Tested with
 
-Version 1.0 has been in use on **one setup**: 2 × Tactacam Reveal **Pro 4** with the Pro
+Trailwatch is in use on **one setup**: 2 × Tactacam Reveal **Pro 4** with the Pro
 plan, Home Assistant OS in a virtual machine on an Apple Silicon Mac, the Companion app
 on an iPhone, and Claude as the AI Task, in the United States.
 
-Version 1.1 was tested with automatic tests, in the official Home Assistant container and
-in a browser, with a stand-in for the Reveal service. It has **not been used with real
-cameras yet**. Other camera models, Raspberry Pi and Android are untested. Reports are
-welcome.
+Version 1.1 has run there since December 27, 2026. Tested on that setup: the update from
+1.0, checking Reveal for photos, the photo list, playing videos, a zip download, and the
+built-in model on archived photos. **Not seen there yet**: a new photo from a camera, a phone
+alert and a requested video. Those were only tested with a stand-in for the Reveal service.
+Other camera models, Raspberry Pi and Android are untested. Reports are welcome.
 
 ## Running the tests
 

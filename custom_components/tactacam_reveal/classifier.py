@@ -387,6 +387,15 @@ class MediaClassifier:
         frames = (f for f in local.get("frames") or [] if isinstance(f, dict) and "time" in f)
         return next((frame["time"] for frame in frames if shows(frame)), None)
 
+    def _main_animal_unnamed(self, local: dict[str, Any]) -> bool:
+        """Whether only animals that are harder to make out than another one have a name."""
+        named, unnamed = [0.0], [0.0]
+        for subject in local.get("subjects") or []:
+            if subject.get("kind") == "animal":
+                sure = self.label_for(subject) and (subject.get("score") or 0) >= self.min_score
+                (named if sure else unnamed).append(subject.get("confidence") or 0)
+        return max(unnamed) >= MIN_DETECTION and max(unnamed) > max(named) > 0
+
     def _decide_local(self, local: dict[str, Any], medium: str) -> Classification | None:
         """The local model's verdict, or None when it is not sure enough."""
         # A clip's answer lists its frames, a photo's its animals and people.
@@ -415,6 +424,8 @@ class MediaClassifier:
             only_people = not labels.keys() - {person, vehicle}
             if only_people and seen["animal"] >= MIN_DETECTION and self.has_ai:
                 return None  # There is also an animal, which only the AI can name.
+            if medium == "photo" and self.has_ai and self._main_animal_unnamed(local):
+                return None  # A name for something fainter says little about it.
             best = f"{name} ({score:.0%})" if self.label_for(local) in labels else ""
             others = ", ".join(sorted(labels))
             return Classification(

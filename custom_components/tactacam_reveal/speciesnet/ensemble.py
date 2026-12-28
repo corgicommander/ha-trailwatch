@@ -23,6 +23,9 @@ UNKNOWN = "f2efdae9-efb8-48fb-8a91-eccf79ab4ffb;" + ";".join(["no cv result"] * 
 # How many of class, order, family, genus and species name a taxon at each level.
 _LEVELS = {"genus": 4, "family": 3, "order": 2, "class": 1, "kingdom": 0}
 _ROLLUP_THRESHOLD = 0.65
+# SpeciesNet only adds up its best guesses, and the thresholds are made for that. With
+# all labels, the many birds together turn a turtle, for which it has few, into a "bird".
+_GUESSES = 5
 
 
 class Answer(NamedTuple):
@@ -81,8 +84,11 @@ class Ensemble:
         `detected` is the detector's class ("animal", "human" or "vehicle"),
         `scores` the classifier's probability of every label.
         """
-        best = int(scores.argmax())
+        guesses = np.argsort(-scores, kind="stable")[:_GUESSES]
+        best = int(guesses[0])
         top, score = self.labels[best], float(scores[best])
+        likely = np.zeros_like(scores)
+        likely[guesses] = scores[guesses]
 
         if detected == "human":
             if confidence > 0.7:
@@ -107,12 +113,12 @@ class Ensemble:
                 return Answer(top, score, "classifier")
             # Not found in this region: the best relatives that are.
             levels = ("family", "order", "class", "kingdom")
-            found = self._roll_up(scores, levels, score - 1e-10, country, region)
+            found = self._roll_up(likely, levels, score - 1e-10, country, region)
             if found:
                 return found._replace(source=f"classifier+geofence+{found.source}")
             return Answer(UNKNOWN, score, "classifier+geofence+rollup_failed")
 
-        found = self._roll_up(scores, tuple(_LEVELS), _ROLLUP_THRESHOLD, country, region)
+        found = self._roll_up(likely, tuple(_LEVELS), _ROLLUP_THRESHOLD, country, region)
         if found:
             return found._replace(source=f"classifier+{found.source}")
         if detected == "animal" and confidence > 0.5:
@@ -127,7 +133,7 @@ class Ensemble:
         country: str | None,
         region: str | None,
     ) -> Answer | None:
-        """The most precise taxon whose labels together score above `threshold`."""
+        """The most precise taxon whose best guesses together score above `threshold`."""
         for level in levels:
             taxa, index = self._levels[level]
             totals = np.bincount(index, weights=scores, minlength=len(taxa) + 1)[:-1]

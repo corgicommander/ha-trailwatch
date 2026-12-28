@@ -284,3 +284,20 @@ async def test_refresh_while_skipping(hass, setup, waiting):
     review.step(1)
     await task
     assert details(hass).attributes["file"] == waiting[1]
+
+
+async def test_photo_that_is_there_twice(hass, setup, archive, ws):
+    """The sorted copy counts: it has the label and the clip."""
+    item = photo("CAM1", ago(hours=1), 1, clip=True)
+    name = archived(item)
+    camera = archive / "Back_Field"
+    for folder in ("", "reference", "turtle"):
+        (camera / folder).mkdir(parents=True, exist_ok=True)
+        (camera / folder / name).write_bytes(JPEG)
+    (camera / "turtle" / archived(item, "_video.mp4")).write_bytes(b"clip")
+    await setup()
+    answer = (await (await ws())("photo", name))["result"]
+    assert (answer["folder"], answer["video"]) == ("turtle", "downloaded")
+    (camera / "turtle" / name).unlink()
+    answer = (await (await ws())("photo", name))["result"]
+    assert (answer["folder"], answer["photo_url"] is None) == (None, False)

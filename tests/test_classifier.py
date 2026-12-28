@@ -129,6 +129,18 @@ def test_person_with_unnamed_animal(hass) -> None:
     assert classifier(hass, **BOTH)._decide_local(answer, "photo") is None
 
 
+def test_only_a_fainter_animal_has_a_name(hass) -> None:
+    """The AI is asked what the main one is."""
+    main = animal("animal", score=0.66, genus="", cls="", confidence=0.66)
+    bird = animal("bird", score=0.82, genus="", cls="aves", confidence=0.41)
+    answer = {**main, "subjects": [main, bird]}
+    assert classifier(hass)._decide_local(answer, "photo").category == "bird"
+    assert classifier(hass, **BOTH)._decide_local(answer, "photo") is None
+    clear = {**bird, "confidence": 0.9}
+    answer = {**clear, "subjects": [clear, main]}
+    assert classifier(hass, **BOTH)._decide_local(answer, "photo").category == "bird"
+
+
 def test_birds_belong_to_a_group(hass) -> None:
     """So that 'bird' in an alert list also means robins."""
     decided = classifier(hass)._decide_local(animal("american robin", cls="aves"), "photo")

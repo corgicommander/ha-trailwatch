@@ -28,6 +28,7 @@ from custom_components.tactacam_reveal.speciesnet import (
 )
 from custom_components.tactacam_reveal.speciesnet.engine import telling
 from custom_components.tactacam_reveal.speciesnet.ensemble import (
+    ANIMAL,
     BLANK,
     HUMAN,
     VEHICLE,
@@ -91,6 +92,17 @@ def test_region(ensemble) -> None:
     mule = scores(mule=0.9)
     assert ensemble.decide("animal", 0.9, mule, "USA", "CO").label == MULE_DEER
     assert ensemble.decide("animal", 0.9, mule).label == MULE_DEER
+
+
+def test_only_the_best_guesses_are_added_up() -> None:
+    """Many unlikely birds do not make a turtle a bird."""
+    birds = [f"b{n};aves;order{n};family{n};genus{n};species{n};bird {n}" for n in range(12)]
+    bird = "b;aves;;;;;bird"
+    names = Ensemble(birds, [*birds, bird], {})
+    decided = names.decide("animal", 0.8, np.array([0.08] * 12))
+    assert (decided.label, decided.source) == (ANIMAL, "detector")
+    decided = names.decide("animal", 0.8, np.array([0.3, 0.2, 0.2] + [0.01] * 9))
+    assert (decided.label, round(decided.score, 2)) == (bird, 0.72)
 
 
 @pytest.mark.parametrize(

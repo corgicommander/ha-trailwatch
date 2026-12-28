@@ -28,7 +28,7 @@ from .archive import (
     capture_time,
     folder_of,
     friendly_name,
-    locate_relative,
+    locate_shown,
     media_url_path,
     video_of,
 )
@@ -64,7 +64,7 @@ async def _async_locate(hass: HomeAssistant, camera: str, file: str) -> str | No
     if not (SAFE_NAME.fullmatch(camera) and SAFE_NAME.fullmatch(file)):
         return None
     _, root = archive_location(hass)
-    return await hass.async_add_executor_job(locate_relative, root, f"{camera}/{file}")
+    return await hass.async_add_executor_job(locate_shown, root, camera, file)
 
 
 def may_control(hass: HomeAssistant, user: User) -> bool:

@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.1.1
+
+- **Built-in model: turtles and other animals were filed as "bird".** It added up the scores
+  of all 2,498 names it knows, more than half of them birds. SpeciesNet only adds up its
+  five best guesses, and now Trailwatch does too. If you use the built-in model, look through
+  what 1.1.0 sorted as `bird`. The classifier server wasn't affected.
+- If the main animal in a photo has no name and only a fainter one does, the AI is asked
+  (if you've set one up).
+- Photo page: when a photo is in the archive twice, the sorted copy is shown, with its label
+  and video.
+- Good to know since 1.1.0: "Sightings today" has a `last_reset` attribute. A dashboard card
+  that lists all attributes shows it too, unless you leave it out.
+
 ## 1.1.0
 
 ### New

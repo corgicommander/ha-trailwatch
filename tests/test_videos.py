@@ -289,7 +289,11 @@ async def test_second_copies_are_only_removed_on_request(hass, setup, archive, k
     assert issue.translation_placeholders == {"count": "2", "size": "1 MB"}
     assert files(archive) == before
     flow = await repairs.async_create_fix_flow(hass, videos.ISSUE_COPIES, None)
-    flow.hass, flow.handler, flow.issue_id = hass, "tactacam_reveal", videos.ISSUE_COPIES
+    flow.hass, flow.handler, flow.context = (
+        hass,
+        "tactacam_reveal",
+        {"issue_id": videos.ISSUE_COPIES},
+    )
     flow.flow_id = "flow"
     assert (await flow.async_step_init())["description_placeholders"]["count"] == "2"
     await flow.async_step_confirm({})
