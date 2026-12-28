@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.2
+
+- The README and guide say what has been tested with real cameras, now including alerts and
+  requested videos. The integration itself is unchanged.
+
 ## 1.1.1
 
 - **Built-in model: turtles and other animals were filed as "bird".** It added up the scores
